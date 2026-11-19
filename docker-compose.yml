@@ -1,0 +1,87 @@
+services:
+  api-1: &api-service
+    build:
+      context: ./api
+    image: sentinel-cloud-api:latest
+    container_name: api-1
+    mem_limit: 128m
+    expose:
+      - "8000"
+    environment:
+      - NODE_NAME=api-1
+      - ZONE=zone-a
+    labels:
+      sentinel.managed: "true"
+      sentinel.role: "api"
+      sentinel.zone: "zone-a"
+    networks:
+      - sentinel-net
+
+  api-2:
+    <<: *api-service
+    container_name: api-2
+    environment:
+      - NODE_NAME=api-2
+      - ZONE=zone-b
+    labels:
+      sentinel.managed: "true"
+      sentinel.role: "api"
+      sentinel.zone: "zone-b"
+
+  api-3:
+    <<: *api-service
+    container_name: api-3
+    environment:
+      - NODE_NAME=api-3
+      - ZONE=zone-c
+    labels:
+      sentinel.managed: "true"
+      sentinel.role: "api"
+      sentinel.zone: "zone-c"
+
+  gateway:
+    build:
+      context: ./gateway
+    container_name: sentinel-gateway
+    mem_limit: 64m
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./gateway/generated:/etc/nginx/generated
+    depends_on:
+      - api-1
+      - api-2
+      - api-3
+    networks:
+      - sentinel-net
+
+  controller:
+    build:
+      context: ./services/controller
+    container_name: controller
+    mem_limit: 192m
+    ports:
+      - "9000:9000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./gateway/generated:/gateway/generated
+    depends_on:
+      - api-1
+      - api-2
+      - api-3
+      - gateway
+    networks:
+      - sentinel-net
+
+  frontend:
+    build:
+      context: ./frontend
+    ports:
+      - "3000:3000"
+    networks:
+      - sentinel-net
+
+networks:
+  sentinel-net:
+    name: sentinel-net
+    driver: bridge
