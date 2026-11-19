@@ -47,6 +47,7 @@ services:
     ports:
       - "8080:8080"
     volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
       - ./gateway/generated:/etc/nginx/generated
     depends_on:
       - api-1

@@ -13,9 +13,10 @@ import urllib.request
 from typing import Optional
 
 import docker
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
+from chaos_engine import ChaosEngine
 from detector import evaluate_step, failure_detector
 from event_bus import event_bus, make_event
 from upstreams import write_upstreams_conf
@@ -58,6 +59,12 @@ class NodeState:
 nodes: dict[str, NodeState] = {}
 replacement_lock = asyncio.Lock()
 max_known_node_index = 3
+
+chaos_engine = ChaosEngine(
+    node_getter=lambda: nodes,
+    event_bus=event_bus,
+    docker_client=docker_client,
+)
 
 
 def node_to_dict(n: NodeState) -> dict:
@@ -489,6 +496,25 @@ def kill_node(name: str):
         raise HTTPException(status_code=404, detail=f"Node {name} not found")
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/chaos/{action}")
+@app.post("/chaos/{action}")
+async def post_chaos(action: str, request: Request):
+    body = {}
+    try:
+        raw = await request.body()
+        if raw:
+            body = json.loads(raw)
+    except Exception:
+        body = {}
+    return await chaos_engine.apply(action, body)
+
+
+@app.get("/api/chaos/active")
+@app.get("/chaos/active")
+def get_chaos_active():
+    return chaos_engine.get_active()
 
 
 @app.websocket("/ws")

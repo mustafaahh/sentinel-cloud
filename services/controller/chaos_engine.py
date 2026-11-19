@@ -1,0 +1,387 @@
+"""Chaos Engine for Sentinel Cloud (P09).
+
+Controls fault injection, timed self-clearing faults, and fault recovery.
+"""
+
+import asyncio
+from datetime import datetime, timezone
+import logging
+import random
+import time
+from typing import Any, Awaitable, Callable, Dict, List, Optional
+import uuid
+
+try:
+    from fastapi import HTTPException
+except ImportError:
+    class HTTPException(Exception):  # type: ignore[no-redef]
+        def __init__(self, status_code: int, detail: Any = None):
+            self.status_code = status_code
+            self.detail = detail
+            super().__init__(f"HTTP {status_code}: {detail}")
+
+logger = logging.getLogger("chaos_engine")
+
+UNSUPPORTED_ACTIONS = {
+    "partition_storage",
+    "heal_partition",
+    "kill_storage",
+    "kill_chunk",
+    "spike",
+}
+
+SUPPORTED_ACTIONS = {
+    "kill_api",
+    "delay",
+    "drop",
+    "cpu_stress",
+    "recover_all",
+}
+
+
+class ChaosEngine:
+    """Manages active chaos faults, timed recovery, and node state adjustments."""
+
+    def __init__(
+        self,
+        node_getter: Callable[[], Dict[str, Any]],
+        event_bus: Any,
+        docker_client: Optional[Any] = None,
+        http_poster: Optional[Callable[[str, Dict[str, Any]], Awaitable[None]]] = None,
+    ):
+        self.node_getter = node_getter
+        self.event_bus = event_bus
+        self.docker_client = docker_client
+        self.http_poster = http_poster or self._default_http_post
+        self._active_faults: Dict[str, Dict[str, Any]] = {}
+        self._tasks: Dict[str, asyncio.Task] = {}
+
+    async def _default_http_post(self, node: str, payload: Dict[str, Any]) -> None:
+        url = f"http://{node}:8000/chaos"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                await client.post(url, json=payload)
+        except Exception as e:
+            logger.warning("Failed to dispatch chaos config to %s: %s", node, e)
+
+    def get_api_nodes(self) -> Dict[str, Any]:
+        """Returns all registered nodes with role 'api'."""
+        all_nodes = self.node_getter()
+        return {
+            name: node
+            for name, node in all_nodes.items()
+            if getattr(node, "role", "api") == "api"
+        }
+
+    def get_active(self) -> List[Dict[str, Any]]:
+        """Lists active faults with seconds remaining."""
+        now = time.time()
+        active = []
+        for f in list(self._active_faults.values()):
+            remaining = max(0.0, round(f["end_time"] - now, 2))
+            active.append({
+                "id": f["id"],
+                "action": f["action"],
+                "node": f.get("node"),
+                "target_nodes": f.get("target_nodes", []),
+                "params": f.get("params", {}),
+                "duration_s": f.get("duration_s", 0),
+                "seconds_remaining": remaining,
+            })
+        return active
+
+    async def apply(self, action: str, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        body = body or {}
+
+        # 1. Actions returning HTTP 501
+        if action in UNSUPPORTED_ACTIONS:
+            raise HTTPException(status_code=501, detail="not built yet")
+
+        # 2. Reject unknown actions with 404
+        if action not in SUPPORTED_ACTIONS:
+            raise HTTPException(status_code=404, detail=f"Unknown chaos action: {action}")
+
+        # 3. Parameter validation (422)
+        duration_s = body.get("duration_s")
+        if duration_s is not None:
+            try:
+                duration_s = float(duration_s)
+                if duration_s < 0:
+                    raise HTTPException(status_code=422, detail="duration_s cannot be negative")
+            except (ValueError, TypeError):
+                raise HTTPException(status_code=422, detail="Invalid duration_s")
+
+        if action == "kill_api":
+            return await self._apply_kill_api(body.get("node"))
+        elif action == "recover_all":
+            return await self._apply_recover_all()
+        elif action == "delay":
+            return await self._apply_delay(body, duration_s)
+        elif action == "drop":
+            return await self._apply_drop(body, duration_s)
+        elif action == "cpu_stress":
+            return await self._apply_cpu_stress(body, duration_s)
+
+        raise HTTPException(status_code=404, detail=f"Unhandled action {action}")
+
+    async def _apply_kill_api(self, target_node: Optional[str]) -> Dict[str, Any]:
+        api_nodes = self.get_api_nodes()
+        if not target_node:
+            healthy = [n for n, s in api_nodes.items() if getattr(s, "state", "") == "healthy"]
+            if not healthy:
+                raise HTTPException(status_code=422, detail="No healthy API nodes available to kill")
+            target_node = random.choice(healthy)
+        else:
+            if target_node not in api_nodes:
+                raise HTTPException(status_code=422, detail=f"API node {target_node} not found")
+
+        if self.docker_client:
+            try:
+                container = self.docker_client.containers.get(target_node)
+                container.stop()
+            except Exception as e:
+                logger.error("Failed to stop container %s: %s", target_node, e)
+                raise HTTPException(status_code=500, detail=str(e))
+
+        self._emit_event(
+            "chaos_started",
+            f"Killed API node {target_node}",
+            node=target_node,
+            data={"action": "kill_api", "node": target_node},
+        )
+        return {"status": "applied", "action": "kill_api", "node": target_node}
+
+    async def _apply_delay(self, body: Dict[str, Any], duration_s: Optional[float]) -> Dict[str, Any]:
+        delay_ms = body.get("delay_ms")
+        if delay_ms is None or delay_ms < 0:
+            raise HTTPException(status_code=422, detail="delay_ms must be non-negative")
+        if duration_s is None or duration_s <= 0:
+            raise HTTPException(status_code=422, detail="duration_s must be positive")
+
+        target_node = body.get("node")
+        api_nodes = self.get_api_nodes()
+        if target_node:
+            if target_node not in api_nodes:
+                raise HTTPException(status_code=422, detail=f"Node {target_node} not found")
+            target_nodes = [target_node]
+        else:
+            target_nodes = [n for n, s in api_nodes.items() if getattr(s, "state", "") == "healthy"]
+
+        for node in target_nodes:
+            await self.http_poster(node, {"delay_ms": delay_ms})
+
+        fault_id = f"chaos_{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        fault = {
+            "id": fault_id,
+            "action": "delay",
+            "node": target_node,
+            "target_nodes": target_nodes,
+            "params": {"delay_ms": delay_ms},
+            "duration_s": duration_s,
+            "start_time": now,
+            "end_time": now + duration_s,
+        }
+        self._active_faults[fault_id] = fault
+
+        self._emit_event(
+            "chaos_started",
+            f"Chaos delay ({delay_ms}ms, {duration_s}s) started on {target_node or 'all API nodes'}",
+            node=target_node,
+            data={"action": "delay", "delay_ms": delay_ms, "duration_s": duration_s, "fault_id": fault_id},
+        )
+
+        task = asyncio.create_task(
+            self._timer_revert(fault_id, duration_s, target_nodes, {"delay_ms": 0}, "delay", target_node)
+        )
+        self._tasks[fault_id] = task
+
+        return {
+            "status": "applied",
+            "fault_id": fault_id,
+            "action": "delay",
+            "target_nodes": target_nodes,
+            "duration_s": duration_s,
+        }
+
+    async def _apply_drop(self, body: Dict[str, Any], duration_s: Optional[float]) -> Dict[str, Any]:
+        pct = body.get("pct")
+        if pct is None or pct < 0 or pct > 100:
+            raise HTTPException(status_code=422, detail="pct must be between 0 and 100")
+        if duration_s is None or duration_s <= 0:
+            raise HTTPException(status_code=422, detail="duration_s must be positive")
+
+        target_node = body.get("node")
+        api_nodes = self.get_api_nodes()
+        if target_node:
+            if target_node not in api_nodes:
+                raise HTTPException(status_code=422, detail=f"Node {target_node} not found")
+            target_nodes = [target_node]
+        else:
+            target_nodes = [n for n, s in api_nodes.items() if getattr(s, "state", "") == "healthy"]
+
+        for node in target_nodes:
+            await self.http_poster(node, {"drop_pct": float(pct)})
+
+        fault_id = f"chaos_{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        fault = {
+            "id": fault_id,
+            "action": "drop",
+            "node": target_node,
+            "target_nodes": target_nodes,
+            "params": {"pct": pct},
+            "duration_s": duration_s,
+            "start_time": now,
+            "end_time": now + duration_s,
+        }
+        self._active_faults[fault_id] = fault
+
+        self._emit_event(
+            "chaos_started",
+            f"Chaos drop ({pct}%, {duration_s}s) started on {target_node or 'all API nodes'}",
+            node=target_node,
+            data={"action": "drop", "pct": pct, "duration_s": duration_s, "fault_id": fault_id},
+        )
+
+        task = asyncio.create_task(
+            self._timer_revert(fault_id, duration_s, target_nodes, {"drop_pct": 0.0}, "drop", target_node)
+        )
+        self._tasks[fault_id] = task
+
+        return {
+            "status": "applied",
+            "fault_id": fault_id,
+            "action": "drop",
+            "target_nodes": target_nodes,
+            "duration_s": duration_s,
+        }
+
+    async def _apply_cpu_stress(self, body: Dict[str, Any], duration_s: Optional[float]) -> Dict[str, Any]:
+        if duration_s is None or duration_s <= 0:
+            raise HTTPException(status_code=422, detail="duration_s must be positive")
+
+        target_node = body.get("node")
+        api_nodes = self.get_api_nodes()
+        if target_node:
+            if target_node not in api_nodes:
+                raise HTTPException(status_code=422, detail=f"Node {target_node} not found")
+            target_nodes = [target_node]
+        else:
+            healthy = [n for n, s in api_nodes.items() if getattr(s, "state", "") == "healthy"]
+            target_nodes = [random.choice(healthy)] if healthy else []
+
+        for node in target_nodes:
+            await self.http_poster(node, {"cpu_burn": True})
+
+        fault_id = f"chaos_{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        fault = {
+            "id": fault_id,
+            "action": "cpu_stress",
+            "node": target_node,
+            "target_nodes": target_nodes,
+            "params": {"cpu_burn": True},
+            "duration_s": duration_s,
+            "start_time": now,
+            "end_time": now + duration_s,
+        }
+        self._active_faults[fault_id] = fault
+
+        self._emit_event(
+            "chaos_started",
+            f"Chaos cpu_stress ({duration_s}s) started on {target_node or target_nodes}",
+            node=target_node,
+            data={"action": "cpu_stress", "duration_s": duration_s, "fault_id": fault_id},
+        )
+
+        task = asyncio.create_task(
+            self._timer_revert(fault_id, duration_s, target_nodes, {"cpu_burn": False}, "cpu_stress", target_node)
+        )
+        self._tasks[fault_id] = task
+
+        return {
+            "status": "applied",
+            "fault_id": fault_id,
+            "action": "cpu_stress",
+            "target_nodes": target_nodes,
+            "duration_s": duration_s,
+        }
+
+    async def _timer_revert(
+        self,
+        fault_id: str,
+        duration_s: float,
+        target_nodes: List[str],
+        revert_payload: Dict[str, Any],
+        action: str,
+        node: Optional[str],
+    ) -> None:
+        try:
+            await asyncio.sleep(duration_s)
+            for target in target_nodes:
+                await self.http_poster(target, revert_payload)
+            self._active_faults.pop(fault_id, None)
+            self._tasks.pop(fault_id, None)
+
+            self._emit_event(
+                "chaos_ended",
+                f"Chaos fault {action} expired on {node or 'all API nodes'}",
+                node=node,
+                data={"action": action, "node": node, "reason": "expired", "fault_id": fault_id},
+            )
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.error("Error in chaos timer revert for %s: %s", fault_id, e)
+
+    async def _apply_recover_all(self) -> Dict[str, Any]:
+        for task in self._tasks.values():
+            task.cancel()
+        self._tasks.clear()
+
+        cleared_count = len(self._active_faults)
+        for fault_id, fault in list(self._active_faults.items()):
+            action = fault.get("action", "unknown")
+            node = fault.get("node")
+            self._emit_event(
+                "chaos_ended",
+                f"Chaos fault {action} cancelled by recover_all",
+                node=node,
+                data={"action": action, "node": node, "reason": "recovered", "fault_id": fault_id},
+            )
+        self._active_faults.clear()
+
+        api_nodes = self.get_api_nodes()
+        reset_payload = {"delay_ms": 0, "drop_pct": 0.0, "cpu_burn": False}
+        for node in api_nodes.keys():
+            await self.http_poster(node, reset_payload)
+
+        self._emit_event(
+            "chaos_ended",
+            "All chaos faults cleared by recover_all",
+            node=None,
+            data={"action": "recover_all", "reason": "recovered"},
+        )
+        return {"status": "ok", "message": "all faults recovered", "cleared_faults": cleared_count}
+
+    def _emit_event(
+        self,
+        event_type: str,
+        message: str,
+        node: Optional[str] = None,
+        data: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        if hasattr(self.event_bus, "publish"):
+            evt = {
+                "id": f"evt_{uuid.uuid4().hex[:12]}",
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "time": datetime.now(timezone.utc).isoformat(),
+                "type": event_type,
+                "severity": "info",
+                "node": node,
+                "message": message,
+                "data": data or {},
+            }
+            self.event_bus.publish(evt)

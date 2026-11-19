@@ -1,0 +1,258 @@
+import asyncio
+from dataclasses import dataclass
+from pathlib import Path
+import pytest
+import sys
+from typing import Any, Dict, List, Optional
+
+# Ensure services/controller is in sys.path
+repo_root = Path(__file__).resolve().parents[2]
+controller_dir = str(repo_root / "services" / "controller")
+if controller_dir not in sys.path:
+    sys.path.insert(0, controller_dir)
+
+from app.chaos_engine import ChaosEngine, HTTPException, SUPPORTED_ACTIONS, UNSUPPORTED_ACTIONS
+from event_bus import EventBus
+
+
+@dataclass
+class DummyNode:
+    name: str
+    role: str = "api"
+    zone: str = "zone-a"
+    state: str = "healthy"
+
+
+class FakeDockerContainer:
+    def __init__(self, name: str):
+        self.name = name
+        self.stopped = False
+
+    def stop(self):
+        self.stopped = True
+
+
+class FakeDockerClient:
+    def __init__(self, containers: List[str]):
+        self._containers = {c: FakeDockerContainer(c) for c in containers}
+
+    @property
+    def containers(self):
+        class _ContainerManager:
+            def __init__(self, c_map):
+                self._map = c_map
+
+            def get(self, name):
+                if name in self._map:
+                    return self._map[name]
+                raise KeyError(f"Container {name} not found")
+
+        return _ContainerManager(self._containers)
+
+
+class FakeHTTPClient:
+    def __init__(self):
+        self.calls: List[Dict[str, Any]] = []
+
+    async def post(self, node: str, payload: Dict[str, Any]):
+        self.calls.append({"node": node, "payload": payload})
+
+
+def make_test_setup(tmp_path):
+    log_file = tmp_path / "events.log"
+    bus = EventBus(log_path=str(log_file))
+    nodes = {
+        "api-1": DummyNode(name="api-1", zone="zone-a", state="healthy"),
+        "api-2": DummyNode(name="api-2", zone="zone-b", state="healthy"),
+        "api-3": DummyNode(name="api-3", zone="zone-c", state="healthy"),
+    }
+    docker_fake = FakeDockerClient(["api-1", "api-2", "api-3"])
+    http_fake = FakeHTTPClient()
+    engine = ChaosEngine(
+        node_getter=lambda: nodes,
+        event_bus=bus,
+        docker_client=docker_fake,
+        http_poster=http_fake.post,
+    )
+    return engine, bus, http_fake, docker_fake, nodes
+
+
+def test_delay_timed_revert(tmp_path):
+    async def _run():
+        engine, bus, http_fake, _, _ = make_test_setup(tmp_path)
+
+        res = await engine.apply("delay", {"node": "api-1", "delay_ms": 200, "duration_s": 0.1})
+        assert res["status"] == "applied"
+        assert res["action"] == "delay"
+        assert "api-1" in res["target_nodes"]
+
+        # Verify call to API node
+        assert len(http_fake.calls) == 1
+        assert http_fake.calls[0] == {"node": "api-1", "payload": {"delay_ms": 200}}
+
+        # Active faults should have 1 item
+        active = engine.get_active()
+        assert len(active) == 1
+        assert active[0]["action"] == "delay"
+        assert active[0]["seconds_remaining"] >= 0.0
+
+        # Wait for timed revert (0.1s + buffer)
+        await asyncio.sleep(0.25)
+
+        # Active faults should be cleared
+        assert len(engine.get_active()) == 0
+
+        # Revert call must have been sent
+        assert len(http_fake.calls) == 2
+        assert http_fake.calls[1] == {"node": "api-1", "payload": {"delay_ms": 0}}
+
+        # Check events logged in bus
+        events = bus.store.get_all()
+        event_types = [e["type"] for e in events]
+        assert "chaos_started" in event_types
+        assert "chaos_ended" in event_types
+
+    asyncio.run(_run())
+
+
+def test_delay_all_nodes(tmp_path):
+    async def _run():
+        engine, bus, http_fake, _, _ = make_test_setup(tmp_path)
+
+        res = await engine.apply("delay", {"delay_ms": 300, "duration_s": 0.1})
+        assert res["status"] == "applied"
+        assert len(res["target_nodes"]) == 3
+
+        # All 3 nodes must have received the delay
+        target_called = {c["node"] for c in http_fake.calls}
+        assert target_called == {"api-1", "api-2", "api-3"}
+
+        await asyncio.sleep(0.25)
+        assert len(engine.get_active()) == 0
+
+    asyncio.run(_run())
+
+
+def test_drop_and_cpu_stress(tmp_path):
+    async def _run():
+        engine, bus, http_fake, _, _ = make_test_setup(tmp_path)
+
+        # Test drop
+        res_drop = await engine.apply("drop", {"node": "api-2", "pct": 40, "duration_s": 0.1})
+        assert res_drop["status"] == "applied"
+        assert http_fake.calls[-1] == {"node": "api-2", "payload": {"drop_pct": 40.0}}
+
+        # Test cpu_stress
+        res_cpu = await engine.apply("cpu_stress", {"node": "api-3", "duration_s": 0.1})
+        assert res_cpu["status"] == "applied"
+        assert http_fake.calls[-1] == {"node": "api-3", "payload": {"cpu_burn": True}}
+
+        assert len(engine.get_active()) == 2
+
+        # Wait for both to revert
+        await asyncio.sleep(0.25)
+        assert len(engine.get_active()) == 0
+
+    asyncio.run(_run())
+
+
+def test_recover_all(tmp_path):
+    async def _run():
+        engine, bus, http_fake, _, _ = make_test_setup(tmp_path)
+
+        # Start a delay fault with long duration
+        await engine.apply("delay", {"node": "api-1", "delay_ms": 500, "duration_s": 10.0})
+        await engine.apply("drop", {"node": "api-2", "pct": 50, "duration_s": 10.0})
+        assert len(engine.get_active()) == 2
+
+        http_fake.calls.clear()
+
+        # Apply recover_all
+        rec = await engine.apply("recover_all")
+        assert rec["status"] == "ok"
+        assert rec["cleared_faults"] == 2
+        assert len(engine.get_active()) == 0
+
+        # Ensure all nodes received reset payload
+        reset_nodes = {c["node"] for c in http_fake.calls if c["payload"] == {"delay_ms": 0, "drop_pct": 0.0, "cpu_burn": False}}
+        assert reset_nodes == {"api-1", "api-2", "api-3"}
+
+    asyncio.run(_run())
+
+
+def test_kill_api(tmp_path):
+    async def _run():
+        engine, bus, _, docker_fake, nodes = make_test_setup(tmp_path)
+
+        # Specific node kill
+        res1 = await engine.apply("kill_api", {"node": "api-1"})
+        assert res1["status"] == "applied"
+        assert res1["node"] == "api-1"
+        assert docker_fake.containers.get("api-1").stopped is True
+
+        # Simulate failure detector updating the state of api-1
+        nodes["api-1"].state = "failed"
+
+        # Random node kill
+        res2 = await engine.apply("kill_api", {})
+        assert res2["status"] == "applied"
+        assert res2["node"] in ("api-2", "api-3")
+        assert docker_fake.containers.get(res2["node"]).stopped is True
+
+    asyncio.run(_run())
+
+
+def test_501_unsupported_actions(tmp_path):
+    async def _run():
+        engine, _, _, _, _ = make_test_setup(tmp_path)
+
+        for act in ["partition_storage", "heal_partition", "kill_storage", "kill_chunk", "spike"]:
+            with pytest.raises(HTTPException) as exc:
+                await engine.apply(act)
+            assert exc.value.status_code == 501
+            assert "not built yet" in exc.value.detail
+
+    asyncio.run(_run())
+
+
+def test_404_unknown_action(tmp_path):
+    async def _run():
+        engine, _, _, _, _ = make_test_setup(tmp_path)
+
+        with pytest.raises(HTTPException) as exc:
+            await engine.apply("non_existent_chaos_action")
+        assert exc.value.status_code == 404
+
+    asyncio.run(_run())
+
+
+def test_422_bad_values(tmp_path):
+    async def _run():
+        engine, _, _, _, _ = make_test_setup(tmp_path)
+
+        # Negative duration
+        with pytest.raises(HTTPException) as exc:
+            await engine.apply("delay", {"delay_ms": 100, "duration_s": -5})
+        assert exc.value.status_code == 422
+
+        # Negative delay_ms
+        with pytest.raises(HTTPException) as exc:
+            await engine.apply("delay", {"delay_ms": -10, "duration_s": 5})
+        assert exc.value.status_code == 422
+
+        # pct > 100
+        with pytest.raises(HTTPException) as exc:
+            await engine.apply("drop", {"pct": 150, "duration_s": 5})
+        assert exc.value.status_code == 422
+
+        # pct < 0
+        with pytest.raises(HTTPException) as exc:
+            await engine.apply("drop", {"pct": -1, "duration_s": 5})
+        assert exc.value.status_code == 422
+
+        # invalid node
+        with pytest.raises(HTTPException) as exc:
+            await engine.apply("delay", {"node": "unknown-node", "delay_ms": 100, "duration_s": 5})
+        assert exc.value.status_code == 422
+
+    asyncio.run(_run())
