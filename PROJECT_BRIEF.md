@@ -1,0 +1,86 @@
+# SENTINEL CLOUD: PROJECT BRIEF
+
+## 1. What we are building
+Sentinel Cloud is a small cloud platform that runs websites and keeps them alive. A controller watches every server, replaces dead ones, adds servers when traffic grows, keeps data in 3 replicas with quorum rules, runs a mini file system and batch jobs, enforces SLA targets, defends against attacks, and shows everything on a live dashboard. Showpieces: one-click website hosting, live vote with zero data loss, attack arena, predictive vs reactive autoscaling. 
+Everything runs with Docker on one machine (laptop) and can later run on 2-3 machines.
+
+## 2. Tech stack (do not change)
+- Python 3.11, FastAPI, uvicorn, pydantic v2, httpx, prometheus_client, docker (Python SDK), pytest
+- Nginx (gateway), Redis (cache), SQLite (storage nodes), Prometheus 
+- Dashboard: React + Vite + plain CSS variables (no heavy UI library) 
+- Docker Compose for the base system. The controller starts extra containers itself using the Docker SDK. 
+- All Dockerfiles use the repo root as build context. 
+
+## 3. Folder structure 
+sentinel/ 
+PROJECT_BRIEF.md, PROGRESS.md, README.md, config.yaml, docker-compose.yml 
+gateway/ (nginx.conf, generated/upstreams.conf) 
+services/ 
+common/sentinel_common/ (models, events, config, logging) 
+api/app/ (the demo web service, many copies) 
+controller/app/ (the manager) 
+storage/app/ (replicated key-value node, 3 copies) 
+fs_master/app/, fs_chunk/app/ (Sentinel FS) 
+batch_master/app/, batch_worker/app/ (MapReduce) 
+sites/ (sample websites for hosting) 
+dashboard/ (React app) 
+tools/ (loadgen, attack scripts, seed_check, chaos helpers) 
+tests/ (unit, integration, chaos) 
+experiments/ (runner, results, graphs) 
+docs/ 
+
+## 4. Names and ports (fixed) 
+- Gateway container: sentinel-gateway, public port 8080 -> container 80 
+- API containers: api-1, api-2, ... internal port 8000 
+- Controller container: controller, port 9000 
+- Storage nodes: storage-1, storage-2, storage-3, internal port 7000 
+- FS master: fs-master 7100. Chunk servers: chunk-1 ... chunk-6, port 7200 
+- Batch master: batch-master 7300. Workers: worker-1 ... worker-4, port 7310 
+- Redis: redis 6379. Prometheus: prometheus 9090. Dashboard: dashboard 3000 
+- Docker networks: sentinel_edge (gateway, api, controller, dashboard) and sentinel_data (api, controller, storage, fs, batch, redis) 
+- Zones: zone-a, zone-b, zone-c, assigned round robin to every node 
+- Every managed container has labels: sentinel.managed=true, sentinel.role=<api|storage|chunk|worker>, sentinel.zone=<zone> 
+
+## 5. Node states 
+starting, healthy, suspect, failed, replacing, draining 
+
+## 6. Event format (used everywhere) 
+Fields: id, ts (ISO time), type, severity (info, warning, critical), node (or null), message (plain English), data (object). 
+Example types: node_suspect, node_failed, node_replaced, scale_up, scale_down, partition_started, sla_violation, attack_blocked.
+
+## 7. Service contracts 
+(Each task that adds an endpoint MUST append it here. Never rename an existing one.) 
+API service (port 8000): 
+- GET /health -> status, node, ready, uptime_s 
+- GET /whoami -> node, zone, time. Every response also has header X-Node 
+- GET /work?ms=100 -> burns CPU for ms milliseconds 
+- GET /metrics -> Prometheus text 
+- GET/POST /chaos -> read or set delay_ms, drop_pct, cpu_burn 
+Controller (port 9000): 
+- GET /api/nodes, GET /api/nodes/{name}, POST /api/nodes/{name}/kill 
+- GET /api/events?limit=100, WebSocket /ws (pushes every event and node change) 
+- WebSocket /ws message format:
+  - On connect: {type: 'snapshot', payload: {nodes: [...], events: [...] (last 50)}}
+  - Live stream: {type: 'event', payload: Event} on every event
+  - Live stream: {type: 'node', payload: NodeInfo} on every node state change
+  - Heartbeat: {type: 'ping'} every 15 seconds 
+
+## 8. config.yaml (single source of settings) 
+cluster (api_replicas 3, min 2, max 8), health (interval_s 1, suspect_after 2, fail_after 3, timeout_s 0.8), autoscale (scale_up_cpu 75, scale_down_cpu 35, up_window_s 5, down_window_s 30, cooldown_s 20, mode reactive), storage (n 3, w 2, r 2, mode strong), sla (availability 99.9, p95_ms 250, p99_ms 500), tenants (gold, silver, bronze). Services read it through sentinel_common.config. No settings hardcoded in code. 
+
+## 9. Coding rules 
+- Type hints, small files (under 300 lines), simple clear comments 
+- Hostnames and ports come from environment variables or config, never hardcoded 
+- Every service has GET /health, a Dockerfile, and at least one test 
+- JSON logs, one line per event 
+- Do not add libraries outside the stack in section 2 without asking 
+- Do not edit files outside the task scope. Do not rename contracts. 
+- If this brief conflicts with a task, STOP and ask. 
+
+## 10. FINISH STEPS (after every task) 
+1. Run the task's DONE WHEN test. If it fails, fix it and run again until it passes. 
+2. Run all existing tests (pytest). Nothing from earlier tasks may break. 
+3. Update PROGRESS.md: task id, what was built, files created or changed, how to test, known issues. 
+4. If you added endpoints, append them to section 7 of this brief. 
+5. Local git only: git add -A and git commit -m with the task id. Never push anywhere. 
+6. Print a 5-line summary and STOP. Do not start the next task.

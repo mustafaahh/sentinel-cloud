@@ -13,10 +13,11 @@ import urllib.request
 from typing import Optional
 
 import docker
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from detector import evaluate_step, failure_detector
+from event_bus import event_bus, make_event
 from upstreams import write_upstreams_conf
 
 logging.basicConfig(
@@ -46,6 +47,7 @@ class NodeState:
     name: str
     zone: str
     state: str  # "starting", "healthy", "suspect", "failed"
+    role: str = "api"
     last_latency_ms: float = 0.0
     consecutive_failures: int = 0
     first_failure_time: Optional[float] = None
@@ -54,23 +56,50 @@ class NodeState:
 
 
 nodes: dict[str, NodeState] = {}
-events: list[dict] = []
 replacement_lock = asyncio.Lock()
 max_known_node_index = 3
 
 
-def add_event(event_type: str, node: str, message: str, **kwargs) -> dict:
-    event = {
-        "time": datetime.now(timezone.utc).isoformat(),
-        "type": event_type,
-        "node": node,
-        "message": message,
-        **kwargs
+def node_to_dict(n: NodeState) -> dict:
+    return {
+        "name": n.name,
+        "role": n.role,
+        "zone": n.zone,
+        "state": n.state,
+        "last_latency_ms": n.last_latency_ms,
+        "consecutive_failures": n.consecutive_failures,
     }
-    events.append(event)
-    if len(events) > 200:
-        events.pop(0)
-    logger.info("EVENT [%s] %s: %s", event_type, node, message)
+
+
+def notify_node_changed(n: NodeState) -> None:
+    event_bus.publish_node(node_to_dict(n))
+
+
+def add_event(
+    event_type: str,
+    node: Optional[str],
+    message: str,
+    severity: Optional[str] = None,
+    **kwargs,
+) -> dict:
+    if not severity:
+        if "failed" in event_type:
+            severity = "critical"
+        elif "suspect" in event_type:
+            severity = "warning"
+        else:
+            severity = "info"
+
+    event = make_event(
+        event_type=event_type,
+        severity=severity,
+        message=message,
+        node=node,
+        data=kwargs,
+        **kwargs,
+    )
+    event_bus.publish(event)
+    logger.info("EVENT [%s] (%s) %s: %s", event_type, severity, node, message)
     return event
 
 
@@ -125,7 +154,6 @@ def sync_upstreams():
     """Syncs current healthy nodes to upstreams.conf."""
     healthy_servers = [n.name for n in nodes.values() if n.state == "healthy"]
     if not healthy_servers:
-        # Fall back to any non-failed servers if no healthy yet
         healthy_servers = [n.name for n in nodes.values() if n.state != "failed"]
     if healthy_servers:
         try:
@@ -168,12 +196,15 @@ def discover_managed_nodes():
             current_names.add(name)
             zone = c.labels.get("sentinel.zone", "zone-a")
             if name not in nodes:
-                nodes[name] = NodeState(
+                node = NodeState(
                     name=name,
                     zone=zone,
                     state="starting" if c.status == "running" else "failed",
                 )
-        # Prune entries no longer in Docker
+                nodes[name] = node
+                notify_node_changed(node)
+
+        # Prune dead nodes no longer in Docker
         dead_keys = [k for k in list(nodes.keys()) if k not in current_names and not k.startswith("missing-")]
         for k in dead_keys:
             del nodes[k]
@@ -252,6 +283,7 @@ async def replace_node(failed_node_name: str):
         del nodes[failed_node_name]
         new_node = NodeState(name=new_name, zone=zone, state="starting")
         nodes[new_name] = new_node
+        notify_node_changed(new_node)
 
         # (d) wait until it is healthy
         logger.info("Waiting for replacement %s to become healthy...", new_name)
@@ -264,6 +296,7 @@ async def replace_node(failed_node_name: str):
                 new_node.last_latency_ms = round(lat, 2)
                 new_node.consecutive_failures = 0
                 healthy = True
+                notify_node_changed(new_node)
                 break
             await asyncio.sleep(0.3)
 
@@ -288,13 +321,16 @@ async def replace_node(failed_node_name: str):
             event_type="node_replaced",
             node=failed_node_name,
             message=f"Node {failed_node_name} replaced by {new_name}",
+            severity="info",
             detect_s=detect_s,
             recover_s=recover_s,
+            mttd_s=detect_s,
+            mttr_s=recover_s,
         )
 
 
 async def health_monitor_loop():
-    """Health monitor: every second call GET http://<name>:8000/health with timeout 0.8s."""
+    """Health monitor: every second call GET http://<node>:8000/health with timeout 0.8s."""
     while True:
         try:
             discover_managed_nodes()
@@ -319,21 +355,32 @@ async def health_monitor_loop():
                     node.first_failure_time = None
 
                 # Detect state transitions
-                if prev_state != "suspect" and new_state == "suspect":
-                    add_event(
-                        event_type="node_suspect",
-                        node=node.name,
-                        message=f"Node {node.name} is suspect after {new_fails} missed checks"
-                    )
-                elif prev_state != "failed" and new_state == "failed":
-                    node.failed_time = time.time()
-                    add_event(
-                        event_type="node_failed",
-                        node=node.name,
-                        message=f"Node {node.name} failed after {new_fails} missed checks"
-                    )
-                    # Trigger replacement
-                    asyncio.create_task(replace_node(node.name))
+                if prev_state != new_state:
+                    notify_node_changed(node)
+
+                    if prev_state != "suspect" and new_state == "suspect":
+                        add_event(
+                            event_type="node_suspect",
+                            node=node.name,
+                            message=f"Node {node.name} is suspect after {new_fails} missed checks",
+                            severity="warning",
+                        )
+                    elif prev_state != "failed" and new_state == "failed":
+                        node.failed_time = time.time()
+                        add_event(
+                            event_type="node_failed",
+                            node=node.name,
+                            message=f"Node {node.name} failed after {new_fails} missed checks",
+                            severity="critical",
+                        )
+                        asyncio.create_task(replace_node(node.name))
+                    elif prev_state == "suspect" and new_state == "healthy":
+                        add_event(
+                            event_type="node_healthy",
+                            node=node.name,
+                            message=f"Node {node.name} returned to healthy",
+                            severity="info",
+                        )
         except Exception as e:
             logger.error("Error in health monitor loop: %s", e)
 
@@ -366,7 +413,9 @@ async def cluster_size_check_loop():
 
                 logger.info("Cluster has only %d nodes in pipeline. Spawning replacement for zone %s", len(candidate_nodes), missing_zone)
                 dummy_name = f"missing-{missing_zone}"
-                nodes[dummy_name] = NodeState(name=dummy_name, zone=missing_zone, state="failed")
+                dummy_node = NodeState(name=dummy_name, zone=missing_zone, state="failed")
+                nodes[dummy_name] = dummy_node
+                notify_node_changed(dummy_node)
                 asyncio.create_task(replace_node(dummy_name))
         except Exception as e:
             logger.error("Error in cluster size check loop: %s", e)
@@ -374,7 +423,6 @@ async def cluster_size_check_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup
     logger.info("Controller starting up...")
     discover_managed_nodes()
     sync_upstreams()
@@ -382,7 +430,6 @@ async def lifespan(app: FastAPI):
     task_monitor = asyncio.create_task(health_monitor_loop())
     task_size = asyncio.create_task(cluster_size_check_loop())
     yield
-    # Shutdown
     task_monitor.cancel()
     task_size.cancel()
 
@@ -404,26 +451,28 @@ def health():
     return {"status": "ok"}
 
 
+@app.get("/api/nodes")
 @app.get("/nodes")
 def get_nodes():
-    return [
-        {
-            "name": n.name,
-            "zone": n.zone,
-            "state": n.state,
-            "last_latency_ms": n.last_latency_ms,
-            "consecutive_failures": n.consecutive_failures,
-        }
-        for n in nodes.values()
-    ]
+    return [node_to_dict(n) for n in nodes.values()]
 
 
+@app.get("/api/nodes/{name}")
+@app.get("/nodes/{name}")
+def get_node(name: str):
+    node = nodes.get(name)
+    if not node:
+        raise HTTPException(status_code=404, detail=f"Node {name} not found")
+    return node_to_dict(node)
+
+
+@app.get("/api/events")
 @app.get("/events")
-def get_events(limit: int = Query(default=50, ge=1, le=200)):
-    # Return latest events first
-    return events[-limit:][::-1]
+def get_events(limit: int = Query(default=100, ge=1, le=1000)):
+    return event_bus.store.get_last(limit)[::-1]
 
 
+@app.post("/api/nodes/{name}/kill")
 @app.post("/nodes/{name}/kill")
 def kill_node(name: str):
     if not docker_client:
@@ -433,9 +482,40 @@ def kill_node(name: str):
         c.stop()
         if name in nodes:
             nodes[name].kill_time = time.time()
+            notify_node_changed(nodes[name])
         logger.info("Node %s stopped via kill endpoint", name)
         return {"status": "killed", "node": name}
     except docker.errors.NotFound:
         raise HTTPException(status_code=404, detail=f"Node {name} not found")
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket):
+    await websocket.accept()
+    q = event_bus.subscribe()
+    try:
+        # Initial snapshot
+        snapshot = {
+            "type": "snapshot",
+            "payload": {
+                "nodes": [node_to_dict(n) for n in list(nodes.values())],
+                "events": event_bus.store.get_last(50),
+            },
+        }
+        await websocket.send_json(snapshot)
+
+        # Stream events and nodes, ping every 15s
+        while True:
+            try:
+                msg = await asyncio.wait_for(q.get(), timeout=15.0)
+                await websocket.send_json(msg)
+            except asyncio.TimeoutError:
+                await websocket.send_json({"type": "ping"})
+    except WebSocketDisconnect:
+        logger.info("WebSocket client disconnected")
+    except Exception as e:
+        logger.debug("WebSocket connection ended: %s", e)
+    finally:
+        event_bus.unsubscribe(q)

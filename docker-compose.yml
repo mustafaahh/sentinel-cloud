@@ -65,6 +65,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./gateway/generated:/gateway/generated
+      - ./data/controller:/data
     depends_on:
       - api-1
       - api-2
