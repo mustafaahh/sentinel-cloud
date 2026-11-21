@@ -10,7 +10,7 @@ import re
 import time
 import urllib.error
 import urllib.request
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
 import docker
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -23,6 +23,37 @@ from detector import evaluate_step, failure_detector
 from event_bus import event_bus, make_event
 from metrics_collector import MetricsCollector
 from upstreams import write_upstreams_conf
+
+try:
+    from app.scheduler.placement import (
+        choose_zone,
+        get_placement_strategy,
+        set_placement_strategy,
+        get_max_nodes_per_zone,
+        set_max_nodes_per_zone,
+    )
+    from app.scheduler.algorithms import (
+        fifo,
+        fair_share,
+        bin_packing,
+        SAMPLE_JOBS,
+        SAMPLE_MACHINES,
+    )
+except ImportError:
+    from scheduler.placement import (
+        choose_zone,
+        get_placement_strategy,
+        set_placement_strategy,
+        get_max_nodes_per_zone,
+        set_max_nodes_per_zone,
+    )
+    from scheduler.algorithms import (
+        fifo,
+        fair_share,
+        bin_packing,
+        SAMPLE_JOBS,
+        SAMPLE_MACHINES,
+    )
 
 logging.basicConfig(
     level=logging.INFO,
@@ -241,7 +272,12 @@ async def replace_node(failed_node_name: str):
             logger.warning("Node %s not in nodes map, skipping replacement", failed_node_name)
             return
 
-        zone = failed_node.zone
+        # Choose zone based on active placement strategy (spread / binpack)
+        active_nodes = {
+            k: v for k, v in nodes.items()
+            if k != failed_node_name and v.state not in ("failed", "draining", "stopped", "removed")
+        }
+        zone = choose_zone(get_placement_strategy(), active_nodes, max_nodes_per_zone=get_max_nodes_per_zone())
         t_fail = failed_node.kill_time or failed_node.first_failure_time or time.time()
         t_detect = failed_node.failed_time or time.time()
         detect_s = max(0.0, round(t_detect - t_fail, 2))
@@ -356,11 +392,8 @@ async def handle_scale_up(target_count: int):
         if candidate_count >= target_count:
             break
 
-        active_counts = {"zone-a": 0, "zone-b": 0, "zone-c": 0}
-        for n in nodes.values():
-            if n.state in ("healthy", "starting") and n.zone in active_counts:
-                active_counts[n.zone] += 1
-        chosen_zone = min(active_counts, key=active_counts.get)
+        active_nodes = {k: v for k, v in nodes.items() if v.state in ("healthy", "starting")}
+        chosen_zone = choose_zone(get_placement_strategy(), active_nodes, max_nodes_per_zone=get_max_nodes_per_zone())
 
         new_name = get_next_free_node_name()
         image_name = get_api_image_name()
@@ -560,13 +593,7 @@ async def cluster_size_check_loop():
             candidate_nodes = [n for n in list(nodes.values()) if n.state in ("healthy", "starting", "suspect")]
             desired = autoscaler.desired_replicas
             if len(candidate_nodes) < desired:
-                active_zones = {n.zone for n in candidate_nodes}
-                all_zones = ["zone-a", "zone-b", "zone-c"]
-                missing_zone = "zone-a"
-                for z in all_zones:
-                    if z not in active_zones:
-                        missing_zone = z
-                        break
+                missing_zone = choose_zone(get_placement_strategy(), candidate_nodes, max_nodes_per_zone=get_max_nodes_per_zone())
 
                 logger.info("Cluster has only %d nodes in pipeline (desired %d). Spawning replacement for zone %s", len(candidate_nodes), desired, missing_zone)
                 dummy_name = f"missing-{missing_zone}"
@@ -719,6 +746,8 @@ class AutoscaleConfigBody(BaseModel):
     min: Optional[int] = None
     max: Optional[int] = None
     desired_replicas: Optional[int] = None
+    placement: Optional[str] = None
+    max_nodes_per_zone: Optional[int] = None
 
 
 @app.get("/api/config/autoscale")
@@ -741,17 +770,113 @@ def update_autoscale_config(body: AutoscaleConfigBody):
             data["min_replicas"] = data.pop("min")
         if "max" in data and "max_replicas" not in data:
             data["max_replicas"] = data.pop("max")
+        if "placement" in data:
+            set_placement_strategy(data["placement"])
+        if "max_nodes_per_zone" in data:
+            set_max_nodes_per_zone(data["max_nodes_per_zone"])
 
         autoscaler.update_config(data)
         healthy_count = len([n for n in nodes.values() if n.state == "healthy"])
         return {
             "status": "updated",
             **autoscaler.config.to_dict(),
+            "placement": get_placement_strategy(),
+            "max_nodes_per_zone": get_max_nodes_per_zone(),
             "desired_replicas": autoscaler.desired_replicas,
             "current_replicas": healthy_count,
         }
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
+
+
+class PlacementConfigRequest(BaseModel):
+    strategy: Optional[str] = None
+    placement: Optional[str] = None
+    max_nodes_per_zone: Optional[int] = None
+
+
+@app.get("/api/config/placement")
+@app.get("/config/placement")
+def get_placement_config():
+    return {
+        "placement": get_placement_strategy(),
+        "strategy": get_placement_strategy(),
+        "max_nodes_per_zone": get_max_nodes_per_zone(),
+    }
+
+
+@app.post("/api/config/placement")
+@app.post("/config/placement")
+def update_placement_config(req: PlacementConfigRequest):
+    strat = req.strategy or req.placement
+    if strat:
+        set_placement_strategy(strat)
+        autoscaler.config.placement = get_placement_strategy()
+    if req.max_nodes_per_zone is not None:
+        set_max_nodes_per_zone(req.max_nodes_per_zone)
+        autoscaler.config.max_nodes_per_zone = get_max_nodes_per_zone()
+    return {
+        "status": "ok",
+        "placement": get_placement_strategy(),
+        "strategy": get_placement_strategy(),
+        "max_nodes_per_zone": get_max_nodes_per_zone(),
+    }
+
+
+class SimulateRequest(BaseModel):
+    algorithm: str
+    jobs: Optional[Any] = None
+    machines: Optional[Any] = None
+
+
+@app.get("/api/scheduler/sample")
+@app.get("/scheduler/sample")
+def get_scheduler_sample():
+    """Returns a readymade workload of 20 jobs from 3 tenants."""
+    return {
+        "jobs": SAMPLE_JOBS,
+        "machines": SAMPLE_MACHINES,
+    }
+
+
+@app.post("/api/scheduler/simulate")
+@app.post("/scheduler/simulate")
+def post_scheduler_simulate(req: SimulateRequest):
+    """Simulates job scheduling using the specified algorithm (fifo, fair_share, bin_packing)."""
+    algo_name = req.algorithm.lower().replace("-", "_").strip()
+    algo_map = {
+        "fifo": fifo,
+        "fair_share": fair_share,
+        "fairshare": fair_share,
+        "bin_packing": bin_packing,
+        "binpacking": bin_packing,
+        "binpack": bin_packing,
+        "bin_pack": bin_packing,
+    }
+    if algo_name not in algo_map:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown algorithm '{req.algorithm}'. Supported: fifo, fair_share, bin_packing",
+        )
+
+    jobs = req.jobs
+    machines = req.machines
+
+    if jobs is None:
+        jobs = SAMPLE_JOBS
+    elif isinstance(jobs, dict) and "jobs" in jobs:
+        if not machines and "machines" in jobs:
+            machines = jobs["machines"]
+        jobs = jobs["jobs"]
+
+    if machines is None:
+        machines = SAMPLE_MACHINES
+    elif isinstance(machines, dict) and "machines" in machines:
+        machines = machines["machines"]
+
+    func = algo_map[algo_name]
+    result = func(jobs, machines)
+    return result
 
 
 @app.websocket("/ws")

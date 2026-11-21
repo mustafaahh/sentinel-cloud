@@ -65,6 +65,10 @@ Controller (port 9000):
 - GET /api/metrics/history?seconds=120 -> list of metrics summary points for the given past seconds (max 600)
 - GET /api/config/autoscale -> read autoscale configuration (thresholds, windows, cooldown, mode, limits, replicas)
 - POST /api/config/autoscale -> update autoscale configuration and thresholds at runtime
+- POST /api/scheduler/simulate -> simulate job scheduling (fifo, fair_share, bin_packing) returning schedule and metrics (makespan, average_wait, utilisation_pct)
+- GET /api/scheduler/sample -> readymade sample workload of 20 jobs from 3 tenants
+- GET /api/config/placement -> get placement strategy (spread / binpack) and max nodes per zone
+- POST /api/config/placement -> update placement strategy and max nodes per zone at runtime
 - WebSocket /ws message format:
   - On connect: {type: 'snapshot', payload: {nodes: [...], events: [...] (last 50)}}
   - Live stream: {type: 'event', payload: Event} on every event

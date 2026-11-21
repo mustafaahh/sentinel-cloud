@@ -11,6 +11,14 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import logging
 from typing import Any, Awaitable, Callable, Dict, Optional
+
+try:
+    from app.scheduler.placement import choose_zone
+except ImportError:
+    try:
+        from scheduler.placement import choose_zone
+    except ImportError:
+        from .app.scheduler.placement import choose_zone
 import uuid
 
 logger = logging.getLogger("autoscaler")
@@ -27,6 +35,8 @@ class AutoscalerConfig:
     min_replicas: int = 3
     max_replicas: int = 8
     desired_replicas: int = 3
+    placement: str = "spread"
+    max_nodes_per_zone: int = 4
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -40,6 +50,8 @@ class AutoscalerConfig:
         mode = data.get("mode", self.mode)
         min_r = data.get("min_replicas", data.get("min", self.min_replicas))
         max_r = data.get("max_replicas", data.get("max", self.max_replicas))
+        placement = data.get("placement", self.placement)
+        max_nz = data.get("max_nodes_per_zone", self.max_nodes_per_zone)
 
         try:
             scale_up = float(scale_up)
@@ -71,6 +83,14 @@ class AutoscalerConfig:
         self.mode = str(mode)
         self.min_replicas = min_r
         self.max_replicas = max_r
+        if str(placement).lower() in ("binpack", "bin_pack", "bin-pack", "bin_packing"):
+            self.placement = "binpack"
+        else:
+            self.placement = "spread"
+        try:
+            self.max_nodes_per_zone = int(max_nz)
+        except (ValueError, TypeError):
+            pass
 
         if "desired_replicas" in data:
             des = int(data["desired_replicas"])
@@ -107,6 +127,15 @@ class Autoscaler:
         self.window_cpus: list[float] = []
         self.is_scaling: bool = False
         self._lock = asyncio.Lock()
+
+    def choose_zone_for_scale_up(self, nodes: Any, node_cpus: Optional[Dict[str, float]] = None) -> str:
+        """Chooses zone for new nodes using configured placement strategy."""
+        return choose_zone(
+            strategy=self.config.placement,
+            nodes=nodes,
+            max_nodes_per_zone=self.config.max_nodes_per_zone,
+            node_cpus=node_cpus,
+        )
 
     def get_avg_cpu(self) -> float:
         """Retrieves the current average CPU of healthy API nodes."""

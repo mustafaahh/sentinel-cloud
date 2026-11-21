@@ -1,0 +1,37 @@
+# Sentinel Cloud System Configuration
+cluster:
+  api_replicas: 3
+  min: 2
+  max: 8
+  placement: spread
+  max_nodes_per_zone: 4
+
+health:
+  interval_s: 1
+  suspect_after: 2
+  fail_after: 3
+  timeout_s: 0.8
+
+autoscale:
+  scale_up_cpu: 75
+  scale_down_cpu: 35
+  up_window_s: 5
+  down_window_s: 30
+  cooldown_s: 20
+  mode: reactive
+
+storage:
+  n: 3
+  w: 2
+  r: 2
+  mode: strong
+
+sla:
+  availability: 99.9
+  p95_ms: 250
+  p99_ms: 500
+
+tenants:
+  - gold
+  - silver
+  - bronze
