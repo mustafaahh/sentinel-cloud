@@ -6,6 +6,13 @@ import time
 from typing import Optional
 from fastapi import FastAPI, Request, Response
 from pydantic import BaseModel
+from prometheus_client import (
+    Counter,
+    Histogram,
+    Gauge,
+    generate_latest,
+    CONTENT_TYPE_LATEST,
+)
 
 NODE_NAME = os.getenv("NODE_NAME", "api-unknown")
 ZONE = os.getenv("ZONE", "zone-unknown")
@@ -40,6 +47,38 @@ def set_cpu_burn(enabled: bool):
         _cpu_burn_thread = None
 
 
+# Prometheus Metrics
+REQUEST_COUNT = Counter(
+    "http_requests_total",
+    "Total HTTP requests",
+    ["status"],
+)
+REQUEST_DURATION = Histogram(
+    "http_request_duration_seconds",
+    "HTTP request latency in seconds",
+    buckets=[0.001, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 10.0],
+)
+NODE_CPU_PERCENT = Gauge(
+    "node_cpu_percent",
+    "Current CPU utilization percent of this API node",
+)
+
+_last_cpu_time = time.process_time()
+_last_wall_time = time.time()
+
+
+def get_current_cpu_percent() -> float:
+    global _last_cpu_time, _last_wall_time
+    now_cpu = time.process_time()
+    now_wall = time.time()
+    dt = max(1e-6, now_wall - _last_wall_time)
+    dcpu = max(0.0, now_cpu - _last_cpu_time)
+    _last_cpu_time = now_cpu
+    _last_wall_time = now_wall
+    pct = min(100.0, (dcpu / dt) * 100.0)
+    return round(pct, 2)
+
+
 class ChaosConfig(BaseModel):
     delay_ms: Optional[int] = None
     drop_pct: Optional[float] = None
@@ -51,14 +90,21 @@ app = FastAPI(title="Sentinel Cloud API")
 
 @app.middleware("http")
 async def chaos_and_header_middleware(request: Request, call_next):
+    start_time = time.perf_counter()
     path = request.url.path.rstrip("/")
-    # Never delay or drop /health or /chaos
-    if path not in ("/health", "/chaos"):
+    if not path:
+        path = "/"
+
+    # Never delay or drop /health, /chaos, /metrics
+    if path not in ("/health", "/chaos", "/metrics"):
         # Check drop_pct
         drop_pct = chaos_state.get("drop_pct", 0.0)
         if drop_pct > 0 and random.uniform(0, 100) < drop_pct:
             resp = Response(status_code=503, content="Service Unavailable (Chaos)")
             resp.headers["X-Node"] = NODE_NAME
+            duration = time.perf_counter() - start_time
+            REQUEST_COUNT.labels(status="503").inc()
+            REQUEST_DURATION.observe(duration)
             return resp
 
         # Check delay_ms
@@ -66,8 +112,21 @@ async def chaos_and_header_middleware(request: Request, call_next):
         if delay_ms > 0:
             await asyncio.sleep(delay_ms / 1000.0)
 
-    response = await call_next(request)
+    try:
+        response = await call_next(request)
+    except Exception:
+        duration = time.perf_counter() - start_time
+        if path != "/metrics":
+            REQUEST_COUNT.labels(status="500").inc()
+            REQUEST_DURATION.observe(duration)
+        raise
+
+    duration = time.perf_counter() - start_time
     response.headers["X-Node"] = NODE_NAME
+    if path != "/metrics":
+        REQUEST_COUNT.labels(status=str(response.status_code)).inc()
+        REQUEST_DURATION.observe(duration)
+
     return response
 
 
@@ -92,6 +151,22 @@ def whoami():
         "zone": ZONE,
         "time": time.time(),
     }
+
+
+@app.get("/work")
+@app.get("/work/")
+def work(ms: int = 100):
+    deadline = time.perf_counter() + (ms / 1000.0)
+    while time.perf_counter() < deadline:
+        _ = 12345 * 54321
+    return {"status": "ok", "ms": ms, "node": NODE_NAME}
+
+
+@app.get("/metrics")
+@app.get("/metrics/")
+def metrics():
+    NODE_CPU_PERCENT.set(get_current_cpu_percent())
+    return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
 @app.get("/chaos")

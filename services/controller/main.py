@@ -19,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from chaos_engine import ChaosEngine
 from detector import evaluate_step, failure_detector
 from event_bus import event_bus, make_event
+from metrics_collector import MetricsCollector
 from upstreams import write_upstreams_conf
 
 logging.basicConfig(
@@ -64,6 +65,10 @@ chaos_engine = ChaosEngine(
     node_getter=lambda: nodes,
     event_bus=event_bus,
     docker_client=docker_client,
+)
+
+metrics_collector = MetricsCollector(
+    node_getter=lambda: nodes,
 )
 
 
@@ -428,6 +433,18 @@ async def cluster_size_check_loop():
             logger.error("Error in cluster size check loop: %s", e)
 
 
+async def metrics_collector_loop():
+    logger.info("Metrics collector loop started")
+    while True:
+        try:
+            await metrics_collector.scrape_tick()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error("Error in metrics collector loop: %s", e)
+        await asyncio.sleep(1.0)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Controller starting up...")
@@ -436,9 +453,11 @@ async def lifespan(app: FastAPI):
 
     task_monitor = asyncio.create_task(health_monitor_loop())
     task_size = asyncio.create_task(cluster_size_check_loop())
+    task_metrics = asyncio.create_task(metrics_collector_loop())
     yield
     task_monitor.cancel()
     task_size.cancel()
+    task_metrics.cancel()
 
 
 app = FastAPI(title="Sentinel Controller", lifespan=lifespan)
@@ -515,6 +534,18 @@ async def post_chaos(action: str, request: Request):
 @app.get("/chaos/active")
 def get_chaos_active():
     return chaos_engine.get_active()
+
+
+@app.get("/api/metrics/summary")
+@app.get("/metrics/summary")
+def get_metrics_summary():
+    return metrics_collector.get_summary()
+
+
+@app.get("/api/metrics/history")
+@app.get("/metrics/history")
+def get_metrics_history(seconds: int = Query(default=120, ge=1, le=600)):
+    return metrics_collector.get_history(seconds=seconds)
 
 
 @app.websocket("/ws")

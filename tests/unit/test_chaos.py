@@ -206,11 +206,39 @@ def test_501_unsupported_actions(tmp_path):
     async def _run():
         engine, _, _, _, _ = make_test_setup(tmp_path)
 
-        for act in ["partition_storage", "heal_partition", "kill_storage", "kill_chunk", "spike"]:
+        for act in ["partition_storage", "heal_partition", "kill_storage", "kill_chunk"]:
             with pytest.raises(HTTPException) as exc:
                 await engine.apply(act)
             assert exc.value.status_code == 501
             assert "not built yet" in exc.value.detail
+
+    asyncio.run(_run())
+
+
+def test_spike_action(tmp_path):
+    async def _run():
+        engine, bus, _, _, _ = make_test_setup(tmp_path)
+        spike_called = []
+
+        async def fake_runner(url, path, rps, duration_s):
+            spike_called.append({"url": url, "path": path, "rps": rps, "duration_s": duration_s})
+            await asyncio.sleep(0.05)
+            return {"sent": 10, "ok": 10, "failed": 0, "p95": 5.0}
+
+        engine.loadgen_runner = fake_runner
+
+        res = await engine.apply("spike", {"rps": 50, "duration_s": 0.05, "path": "/whoami"})
+        assert res["status"] == "applied"
+        assert res["action"] == "spike"
+
+        active = engine.get_active()
+        assert len(active) == 1
+        assert active[0]["action"] == "spike"
+
+        await asyncio.sleep(0.1)
+        assert len(engine.get_active()) == 0
+        assert len(spike_called) == 1
+        assert spike_called[0]["rps"] == 50
 
     asyncio.run(_run())
 

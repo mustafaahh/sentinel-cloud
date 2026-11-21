@@ -27,7 +27,6 @@ UNSUPPORTED_ACTIONS = {
     "heal_partition",
     "kill_storage",
     "kill_chunk",
-    "spike",
 }
 
 SUPPORTED_ACTIONS = {
@@ -35,6 +34,7 @@ SUPPORTED_ACTIONS = {
     "delay",
     "drop",
     "cpu_stress",
+    "spike",
     "recover_all",
 }
 
@@ -48,11 +48,13 @@ class ChaosEngine:
         event_bus: Any,
         docker_client: Optional[Any] = None,
         http_poster: Optional[Callable[[str, Dict[str, Any]], Awaitable[None]]] = None,
+        loadgen_runner: Optional[Callable[..., Awaitable[Dict[str, Any]]]] = None,
     ):
         self.node_getter = node_getter
         self.event_bus = event_bus
         self.docker_client = docker_client
         self.http_poster = http_poster or self._default_http_post
+        self.loadgen_runner = loadgen_runner
         self._active_faults: Dict[str, Dict[str, Any]] = {}
         self._tasks: Dict[str, asyncio.Task] = {}
 
@@ -116,6 +118,8 @@ class ChaosEngine:
             return await self._apply_kill_api(body.get("node"))
         elif action == "recover_all":
             return await self._apply_recover_all()
+        elif action == "spike":
+            return await self._apply_spike(body)
         elif action == "delay":
             return await self._apply_delay(body, duration_s)
         elif action == "drop":
@@ -151,6 +155,78 @@ class ChaosEngine:
             data={"action": "kill_api", "node": target_node},
         )
         return {"status": "applied", "action": "kill_api", "node": target_node}
+
+    async def _apply_spike(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        rps = body.get("rps", 100)
+        duration_s = body.get("duration_s", 10)
+        path = body.get("path", "/whoami")
+        try:
+            rps = float(rps)
+            duration_s = float(duration_s)
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=422, detail="Invalid rps or duration_s")
+
+        if rps <= 0:
+            raise HTTPException(status_code=422, detail="rps must be positive")
+        if duration_s <= 0:
+            raise HTTPException(status_code=422, detail="duration_s must be positive")
+
+        fault_id = f"chaos_{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        fault = {
+            "id": fault_id,
+            "action": "spike",
+            "node": None,
+            "target_nodes": [],
+            "params": {"rps": rps, "duration_s": duration_s, "path": path},
+            "duration_s": duration_s,
+            "start_time": now,
+            "end_time": now + duration_s,
+        }
+        self._active_faults[fault_id] = fault
+
+        self._emit_event(
+            "chaos_started",
+            f"Chaos traffic spike ({rps} rps, {duration_s}s) started against gateway",
+            node=None,
+            data={"action": "spike", "rps": rps, "duration_s": duration_s, "path": path, "fault_id": fault_id},
+        )
+
+        task = asyncio.create_task(
+            self._run_spike_task(fault_id, rps, duration_s, path)
+        )
+        self._tasks[fault_id] = task
+
+        return {
+            "status": "applied",
+            "fault_id": fault_id,
+            "action": "spike",
+            "params": {"rps": rps, "duration_s": duration_s, "path": path},
+            "duration_s": duration_s,
+        }
+
+    async def _run_spike_task(self, fault_id: str, rps: float, duration_s: float, path: str):
+        import os
+        gateway_url = os.getenv("GATEWAY_URL", "http://sentinel-gateway:8080")
+        try:
+            if self.loadgen_runner:
+                await self.loadgen_runner(url=gateway_url, path=path, rps=rps, duration_s=duration_s)
+            else:
+                from loadgen import run_loadgen
+                await run_loadgen(url=gateway_url, path=path, rps=rps, duration_s=duration_s, print_results=False)
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.error("Spike background task failed: %s", e)
+        finally:
+            self._active_faults.pop(fault_id, None)
+            self._tasks.pop(fault_id, None)
+            self._emit_event(
+                "chaos_ended",
+                f"Chaos traffic spike ({rps} rps, {duration_s}s) ended",
+                node=None,
+                data={"action": "spike", "rps": rps, "duration_s": duration_s, "path": path, "fault_id": fault_id},
+            )
 
     async def _apply_delay(self, body: Dict[str, Any], duration_s: Optional[float]) -> Dict[str, Any]:
         delay_ms = body.get("delay_ms")
