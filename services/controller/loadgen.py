@@ -21,7 +21,7 @@ class LoadGenerator:
         rps: float = 100.0,
         duration_s: float = 15.0,
         ramp_to: Optional[float] = None,
-        concurrency_limit: int = 30,
+        concurrency_limit: int = 300,
         timeout_s: float = 5.0,
     ):
         self.base_url = url.rstrip("/")
@@ -55,13 +55,13 @@ class LoadGenerator:
         import httpx
 
         max_rps = max(self.rps, self.ramp_to or self.rps)
-        worker_count = min(self.concurrency_limit, max(15, int(max_rps / 3)))
+        worker_count = min(self.concurrency_limit, max(30, int(max_rps)))
 
         limits = httpx.Limits(
-            max_connections=worker_count + 10,
-            max_keepalive_connections=worker_count + 10,
+            max_connections=worker_count + 20,
+            max_keepalive_connections=worker_count + 20,
         )
-        queue: asyncio.Queue = asyncio.Queue(maxsize=max(100, int(max_rps)))
+        queue: asyncio.Queue = asyncio.Queue(maxsize=max(500, int(max_rps * 2)))
         stop_event = asyncio.Event()
 
         start_time = time.perf_counter()

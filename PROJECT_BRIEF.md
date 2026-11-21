@@ -63,6 +63,8 @@ Controller (port 9000):
 - GET /api/chaos/active -> list active chaos faults with seconds remaining
 - GET /api/metrics/summary -> latest aggregated metrics summary (rps, error_rate, p50, p95, p99, cpu_percent, healthy_nodes)
 - GET /api/metrics/history?seconds=120 -> list of metrics summary points for the given past seconds (max 600)
+- GET /api/config/autoscale -> read autoscale configuration (thresholds, windows, cooldown, mode, limits, replicas)
+- POST /api/config/autoscale -> update autoscale configuration and thresholds at runtime
 - WebSocket /ws message format:
   - On connect: {type: 'snapshot', payload: {nodes: [...], events: [...] (last 50)}}
   - Live stream: {type: 'event', payload: Event} on every event

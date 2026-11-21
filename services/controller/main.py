@@ -15,7 +15,9 @@ from typing import Optional
 import docker
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
+from autoscaler import Autoscaler, AutoscalerConfig
 from chaos_engine import ChaosEngine
 from detector import evaluate_step, failure_detector
 from event_bus import event_bus, make_event
@@ -341,6 +343,148 @@ async def replace_node(failed_node_name: str):
         )
 
 
+def is_recovery_in_progress() -> bool:
+    if replacement_lock.locked():
+        return True
+    return any(n.state in ("failed", "replacing") for n in nodes.values())
+
+
+async def handle_scale_up(target_count: int):
+    """Adds nodes until healthy + starting count reaches target_count."""
+    while True:
+        candidate_count = len([n for n in nodes.values() if n.state in ("healthy", "starting")])
+        if candidate_count >= target_count:
+            break
+
+        active_counts = {"zone-a": 0, "zone-b": 0, "zone-c": 0}
+        for n in nodes.values():
+            if n.state in ("healthy", "starting") and n.zone in active_counts:
+                active_counts[n.zone] += 1
+        chosen_zone = min(active_counts, key=active_counts.get)
+
+        new_name = get_next_free_node_name()
+        image_name = get_api_image_name()
+        logger.info("Autoscaler adding node %s in zone %s (image %s)", new_name, chosen_zone, image_name)
+
+        if docker_client:
+            try:
+                docker_client.containers.run(
+                    image=image_name,
+                    name=new_name,
+                    hostname=new_name,
+                    detach=True,
+                    network=NETWORK_NAME,
+                    mem_limit="128m",
+                    environment={"NODE_NAME": new_name, "ZONE": chosen_zone},
+                    labels={
+                        "sentinel.managed": "true",
+                        "sentinel.role": "api",
+                        "sentinel.zone": chosen_zone,
+                    },
+                )
+            except Exception as e:
+                logger.error("Failed to run autoscaled container %s: %s", new_name, e)
+                break
+
+        new_node = NodeState(name=new_name, zone=chosen_zone, state="starting")
+        nodes[new_name] = new_node
+        notify_node_changed(new_node)
+
+        # Wait until healthy
+        healthy = False
+        wait_deadline = time.time() + 15.0
+        while time.time() < wait_deadline:
+            success, ready, lat = await asyncio.to_thread(check_node_health, new_name)
+            if success and ready:
+                new_node.state = "healthy"
+                new_node.last_latency_ms = round(lat, 2)
+                new_node.consecutive_failures = 0
+                healthy = True
+                notify_node_changed(new_node)
+                break
+            await asyncio.sleep(0.3)
+
+        if healthy:
+            all_healthy = [n.name for n in nodes.values() if n.state == "healthy"]
+            try:
+                write_upstreams_conf(UPSTREAMS_PATH, all_healthy)
+                reload_nginx()
+            except Exception as e:
+                logger.error("Failed to update upstreams for new node %s: %s", new_name, e)
+        else:
+            logger.error("New node %s failed health check within deadline", new_name)
+            break
+
+
+async def handle_scale_down(target_count: int):
+    """Gently scales down nodes until healthy count reaches target_count."""
+    while True:
+        candidate_nodes = [n for n in nodes.values() if n.state == "healthy"]
+        if len(candidate_nodes) <= target_count:
+            break
+
+        def node_sort_key(n: NodeState):
+            m = re.match(r"^api-(\d+)$", n.name)
+            return int(m.group(1)) if m else 0
+
+        sorted_candidates = sorted(candidate_nodes, key=node_sort_key, reverse=True)
+        node_to_remove = sorted_candidates[0]
+        node_name = node_to_remove.name
+
+        logger.info("Autoscaler gently draining and removing node %s", node_name)
+
+        # 1. Mark node draining
+        node_to_remove.state = "draining"
+        notify_node_changed(node_to_remove)
+
+        # 2. Remove it from gateway upstreams and reload Nginx
+        remaining_healthy = [n.name for n in nodes.values() if n.state == "healthy"]
+        try:
+            write_upstreams_conf(UPSTREAMS_PATH, remaining_healthy)
+            reload_nginx()
+        except Exception as e:
+            logger.error("Failed to rewrite upstreams for draining node %s: %s", node_name, e)
+
+        # 3. Wait 3 seconds
+        await asyncio.sleep(3.0)
+
+        # 4. Stop and remove container
+        if docker_client:
+            try:
+                c = docker_client.containers.get(node_name)
+                c.stop(timeout=2)
+                c.remove(force=True)
+                logger.info("Stopped and removed container %s", node_name)
+            except Exception as e:
+                logger.warning("Error stopping/removing container %s: %s", node_name, e)
+
+        # 5. Remove from nodes map
+        if node_name in nodes:
+            del nodes[node_name]
+            event_bus.publish_node({"name": node_name, "state": "removed", "role": "api", "zone": node_to_remove.zone})
+
+
+autoscaler = Autoscaler(
+    config=AutoscalerConfig(
+        scale_up_cpu=75.0,
+        scale_down_cpu=35.0,
+        up_window_s=5,
+        down_window_s=30,
+        cooldown_s=20,
+        mode="reactive",
+        min_replicas=3,
+        max_replicas=8,
+        desired_replicas=3,
+    ),
+    metrics_getter=lambda: metrics_collector.get_summary(),
+    node_getter=lambda: nodes,
+    event_bus=event_bus,
+    scale_up_handler=handle_scale_up,
+    scale_down_handler=handle_scale_down,
+    is_recovering=is_recovery_in_progress,
+)
+
+
 async def health_monitor_loop():
     """Health monitor: every second call GET http://<node>:8000/health with timeout 0.8s."""
     while True:
@@ -400,7 +544,7 @@ async def health_monitor_loop():
 
 
 async def cluster_size_check_loop():
-    """Every 2 seconds, check if fewer than 3 are healthy, starting, or suspect, and start replacement."""
+    """Every 2 seconds, check if fewer than desired are healthy, starting, or suspect, and start replacement."""
     while True:
         await asyncio.sleep(2.0)
         try:
@@ -412,9 +556,10 @@ async def cluster_size_check_loop():
                 asyncio.create_task(replace_node(failed_candidates[0]))
                 continue
 
-            # Nodes that are active or in the failure detection pipeline
+            # Nodes that are active or in the failure detection pipeline (exclude draining)
             candidate_nodes = [n for n in list(nodes.values()) if n.state in ("healthy", "starting", "suspect")]
-            if len(candidate_nodes) < 3:
+            desired = autoscaler.desired_replicas
+            if len(candidate_nodes) < desired:
                 active_zones = {n.zone for n in candidate_nodes}
                 all_zones = ["zone-a", "zone-b", "zone-c"]
                 missing_zone = "zone-a"
@@ -423,7 +568,7 @@ async def cluster_size_check_loop():
                         missing_zone = z
                         break
 
-                logger.info("Cluster has only %d nodes in pipeline. Spawning replacement for zone %s", len(candidate_nodes), missing_zone)
+                logger.info("Cluster has only %d nodes in pipeline (desired %d). Spawning replacement for zone %s", len(candidate_nodes), desired, missing_zone)
                 dummy_name = f"missing-{missing_zone}"
                 dummy_node = NodeState(name=dummy_name, zone=missing_zone, state="failed")
                 nodes[dummy_name] = dummy_node
@@ -445,6 +590,18 @@ async def metrics_collector_loop():
         await asyncio.sleep(1.0)
 
 
+async def autoscaler_loop():
+    logger.info("Autoscaler loop started")
+    while True:
+        try:
+            await autoscaler.tick()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error("Error in autoscaler loop: %s", e)
+        await asyncio.sleep(1.0)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Controller starting up...")
@@ -454,10 +611,12 @@ async def lifespan(app: FastAPI):
     task_monitor = asyncio.create_task(health_monitor_loop())
     task_size = asyncio.create_task(cluster_size_check_loop())
     task_metrics = asyncio.create_task(metrics_collector_loop())
+    task_autoscale = asyncio.create_task(autoscaler_loop())
     yield
     task_monitor.cancel()
     task_size.cancel()
     task_metrics.cancel()
+    task_autoscale.cancel()
 
 
 app = FastAPI(title="Sentinel Controller", lifespan=lifespan)
@@ -546,6 +705,53 @@ def get_metrics_summary():
 @app.get("/metrics/history")
 def get_metrics_history(seconds: int = Query(default=120, ge=1, le=600)):
     return metrics_collector.get_history(seconds=seconds)
+
+
+class AutoscaleConfigBody(BaseModel):
+    scale_up_cpu: Optional[float] = None
+    scale_down_cpu: Optional[float] = None
+    up_window_s: Optional[int] = None
+    down_window_s: Optional[int] = None
+    cooldown_s: Optional[int] = None
+    mode: Optional[str] = None
+    min_replicas: Optional[int] = None
+    max_replicas: Optional[int] = None
+    min: Optional[int] = None
+    max: Optional[int] = None
+    desired_replicas: Optional[int] = None
+
+
+@app.get("/api/config/autoscale")
+@app.get("/config/autoscale")
+def get_autoscale_config():
+    healthy_count = len([n for n in nodes.values() if n.state == "healthy"])
+    return {
+        **autoscaler.config.to_dict(),
+        "desired_replicas": autoscaler.desired_replicas,
+        "current_replicas": healthy_count,
+    }
+
+
+@app.post("/api/config/autoscale")
+@app.post("/config/autoscale")
+def update_autoscale_config(body: AutoscaleConfigBody):
+    try:
+        data = body.model_dump(exclude_unset=True)
+        if "min" in data and "min_replicas" not in data:
+            data["min_replicas"] = data.pop("min")
+        if "max" in data and "max_replicas" not in data:
+            data["max_replicas"] = data.pop("max")
+
+        autoscaler.update_config(data)
+        healthy_count = len([n for n in nodes.values() if n.state == "healthy"])
+        return {
+            "status": "updated",
+            **autoscaler.config.to_dict(),
+            "desired_replicas": autoscaler.desired_replicas,
+            "current_replicas": healthy_count,
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
 
 
 @app.websocket("/ws")

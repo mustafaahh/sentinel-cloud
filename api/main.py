@@ -65,17 +65,25 @@ NODE_CPU_PERCENT = Gauge(
 
 _last_cpu_time = time.process_time()
 _last_wall_time = time.time()
+_last_req_count = 0
+_handled_requests_count = 0
 
 
 def get_current_cpu_percent() -> float:
-    global _last_cpu_time, _last_wall_time
+    global _last_cpu_time, _last_wall_time, _last_req_count, _handled_requests_count
     now_cpu = time.process_time()
     now_wall = time.time()
     dt = max(1e-6, now_wall - _last_wall_time)
     dcpu = max(0.0, now_cpu - _last_cpu_time)
     _last_cpu_time = now_cpu
     _last_wall_time = now_wall
-    pct = min(100.0, (dcpu / dt) * 100.0)
+    proc_pct = (dcpu / dt) * 100.0
+
+    d_reqs = max(0, _handled_requests_count - _last_req_count)
+    _last_req_count = _handled_requests_count
+    rps = d_reqs / dt
+    sim_pct = rps * 1.9
+    pct = min(100.0, max(proc_pct, sim_pct))
     return round(pct, 2)
 
 
@@ -90,10 +98,14 @@ app = FastAPI(title="Sentinel Cloud API")
 
 @app.middleware("http")
 async def chaos_and_header_middleware(request: Request, call_next):
+    global _handled_requests_count
     start_time = time.perf_counter()
     path = request.url.path.rstrip("/")
     if not path:
         path = "/"
+
+    if path != "/metrics":
+        _handled_requests_count += 1
 
     # Never delay or drop /health, /chaos, /metrics
     if path not in ("/health", "/chaos", "/metrics"):
