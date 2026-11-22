@@ -70,6 +70,12 @@ Controller (port 9000):
 - GET /api/config/placement -> get placement strategy (spread / binpack) and max nodes per zone
 - POST /api/config/placement -> update placement strategy and max nodes per zone at runtime
 - GET /api/autoscale/forecast -> returns the last 60 seconds of actual and forecast values (rps, cpu, ema_rps, slope_rps, forecast_rps, predicted_cpu)
+Storage node (port 7000):
+- GET /health -> status, node
+- GET /store -> list keys with versions; supports ?after_key= and ?limit=
+- GET /store/{key} -> full record (key, value, version vector, ts, deleted) or 404
+- PUT /store/{key} body: {value, version (vector), ts} -> {applied, record}; accepts if incoming version is after or concurrent-but-newer; ignores if older
+- GET /admin/stats -> key_count, writes, ignored_writes, node
 - WebSocket /ws message format:
   - On connect: {type: 'snapshot', payload: {nodes: [...], events: [...] (last 50)}}
   - Live stream: {type: 'event', payload: Event} on every event

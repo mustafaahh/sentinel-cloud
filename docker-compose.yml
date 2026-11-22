@@ -16,6 +16,7 @@ services:
       sentinel.zone: "zone-a"
     networks:
       - sentinel-net
+      - sentinel_data
 
   api-2:
     <<: *api-service
@@ -74,16 +75,76 @@ services:
       - gateway
     networks:
       - sentinel-net
+      - sentinel_data
 
   frontend:
     build:
       context: ./frontend
+    container_name: sentinel-cloud-frontend-1
     ports:
       - "3000:3000"
     networks:
       - sentinel-net
 
+  storage-1: &storage-service
+    build:
+      context: .
+      dockerfile: services/storage/Dockerfile
+    image: sentinel-cloud-storage:latest
+    container_name: storage-1
+    mem_limit: 128m
+    expose:
+      - "7000"
+    environment:
+      - NODE_NAME=storage-1
+      - ZONE=zone-a
+      - DATA_DIR=/data
+    labels:
+      sentinel.managed: "true"
+      sentinel.role: "storage"
+      sentinel.zone: "zone-a"
+    volumes:
+      - storage-1-data:/data
+    networks:
+      - sentinel_data
+
+  storage-2:
+    <<: *storage-service
+    container_name: storage-2
+    environment:
+      - NODE_NAME=storage-2
+      - ZONE=zone-b
+      - DATA_DIR=/data
+    labels:
+      sentinel.managed: "true"
+      sentinel.role: "storage"
+      sentinel.zone: "zone-b"
+    volumes:
+      - storage-2-data:/data
+
+  storage-3:
+    <<: *storage-service
+    container_name: storage-3
+    environment:
+      - NODE_NAME=storage-3
+      - ZONE=zone-c
+      - DATA_DIR=/data
+    labels:
+      sentinel.managed: "true"
+      sentinel.role: "storage"
+      sentinel.zone: "zone-c"
+    volumes:
+      - storage-3-data:/data
+
+volumes:
+  storage-1-data:
+  storage-2-data:
+  storage-3-data:
+
 networks:
   sentinel-net:
     name: sentinel-net
+    driver: bridge
+  sentinel_data:
+    name: sentinel_data
     driver: bridge
