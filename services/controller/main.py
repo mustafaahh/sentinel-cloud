@@ -333,6 +333,11 @@ async def replace_node(failed_node_name: str):
                         "sentinel.zone": zone,
                     },
                 )
+                try:
+                    data_net = docker_client.networks.get("sentinel_data")
+                    data_net.connect(new_name)
+                except Exception:
+                    pass
             except Exception as e:
                 logger.error("Failed to run replacement container %s: %s", new_name, e)
                 return
@@ -427,6 +432,11 @@ async def handle_scale_up(target_count: int):
                         "sentinel.zone": chosen_zone,
                     },
                 )
+                try:
+                    data_net = docker_client.networks.get("sentinel_data")
+                    data_net.connect(new_name)
+                except Exception:
+                    pass
             except Exception as e:
                 logger.error("Failed to run autoscaled container %s: %s", new_name, e)
                 break
@@ -843,6 +853,60 @@ def update_placement_config(req: PlacementConfigRequest):
         "strategy": get_placement_strategy(),
         "max_nodes_per_zone": get_max_nodes_per_zone(),
     }
+
+
+# ---------------------------------------------------------------------------
+# Storage quorum config (P15)
+# ---------------------------------------------------------------------------
+
+# Loaded from config.yaml defaults; mutable via POST
+_storage_config: dict[str, Any] = {"n": 3, "w": 2, "r": 2, "mode": "strong"}
+
+# Try to load storage section from config.yaml (simple regex, no pyyaml needed)
+try:
+    _cfg_path = Path(__file__).parent / "config.yaml"
+    if _cfg_path.exists():
+        _cfg_text = _cfg_path.read_text()
+        # Only parse keys under "storage:" section
+        _in_storage = False
+        for _line in _cfg_text.splitlines():
+            if _line.strip() == "storage:":
+                _in_storage = True
+                continue
+            if _in_storage:
+                if _line and not _line[0].isspace():
+                    break  # left the storage section
+                _m = re.match(r"^\s+(n|w|r):\s+(\d+)", _line)
+                if _m:
+                    _storage_config[_m.group(1)] = int(_m.group(2))
+                _m = re.match(r"^\s+mode:\s+(\w+)", _line)
+                if _m:
+                    _storage_config["mode"] = _m.group(1)
+except Exception:
+    pass
+
+
+class StorageConfigBody(BaseModel):
+    n: Optional[int] = None
+    w: Optional[int] = None
+    r: Optional[int] = None
+    mode: Optional[str] = None
+
+
+@app.get("/api/config/storage")
+@app.get("/config/storage")
+def get_storage_config():
+    return dict(_storage_config)
+
+
+@app.post("/api/config/storage")
+@app.post("/config/storage")
+def update_storage_config(body: StorageConfigBody):
+    data = body.model_dump(exclude_unset=True)
+    for key in ("n", "w", "r", "mode"):
+        if key in data:
+            _storage_config[key] = data[key]
+    return {"status": "updated", **_storage_config}
 
 
 class SimulateRequest(BaseModel):

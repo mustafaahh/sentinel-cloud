@@ -56,6 +56,8 @@ API service (port 8000):
 - GET /work?ms=100 -> burns CPU for ms milliseconds 
 - GET /metrics -> Prometheus text 
 - GET/POST /chaos -> read or set delay_ms, drop_pct, cpu_burn 
+- PUT /kv/{key} body value -> acks, nodes_answered, quorum_met, served_by (503 if quorum not met)
+- GET /kv/{key} -> value, version, ts, acks, nodes_answered, quorum_met, served_by (503 if quorum not met)
 Controller (port 9000): 
 - GET /api/nodes, GET /api/nodes/{name}, POST /api/nodes/{name}/kill 
 - GET /api/events?limit=100, WebSocket /ws (pushes every event and node change) 
@@ -70,6 +72,8 @@ Controller (port 9000):
 - GET /api/config/placement -> get placement strategy (spread / binpack) and max nodes per zone
 - POST /api/config/placement -> update placement strategy and max nodes per zone at runtime
 - GET /api/autoscale/forecast -> returns the last 60 seconds of actual and forecast values (rps, cpu, ema_rps, slope_rps, forecast_rps, predicted_cpu)
+- GET /api/config/storage -> read storage quorum configuration (n, w, r, mode)
+- POST /api/config/storage -> update storage quorum configuration at runtime
 Storage node (port 7000):
 - GET /health -> status, node
 - GET /store -> list keys with versions; supports ?after_key= and ?limit=

@@ -2,10 +2,15 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY --from=sentinel-cloud-controller:latest /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
+COPY --from=sentinel-cloud-controller:latest /usr/local/bin /usr/local/bin
 
-COPY main.py .
+COPY api/requirements.txt .
+COPY api/main.py .
+
+# Quorum client and common version-vector library
+COPY services/api/app/quorum.py ./quorum.py
+COPY services/common/sentinel_common/ ./sentinel_common/
 
 EXPOSE 8000
 

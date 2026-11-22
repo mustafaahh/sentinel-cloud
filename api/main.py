@@ -1,8 +1,11 @@
 import asyncio
+import json
 import os
 import random
+import sys
 import threading
 import time
+from contextlib import asynccontextmanager
 from typing import Optional
 from fastapi import FastAPI, Request, Response
 from pydantic import BaseModel
@@ -13,6 +16,13 @@ from prometheus_client import (
     generate_latest,
     CONTENT_TYPE_LATEST,
 )
+
+# Allow importing quorum module (in container: ./quorum.py; locally: services/api/app/quorum.py)
+sys.path.insert(0, os.path.dirname(__file__))
+_local_quorum = os.path.join(os.path.dirname(__file__), "..", "services", "api", "app")
+if os.path.exists(_local_quorum):
+    sys.path.insert(0, os.path.abspath(_local_quorum))
+from quorum import StorageClient, QuorumNotMet, poll_config_loop, get_quorum_config  # noqa: E402
 
 NODE_NAME = os.getenv("NODE_NAME", "api-unknown")
 ZONE = os.getenv("ZONE", "zone-unknown")
@@ -93,7 +103,24 @@ class ChaosConfig(BaseModel):
     cpu_burn: Optional[bool] = None
 
 
-app = FastAPI(title="Sentinel Cloud API")
+class KvPutBody(BaseModel):
+    value: str
+
+
+# Quorum storage client (singleton)
+storage_client = StorageClient(node_name=NODE_NAME)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Start background config poller
+    poller_task = asyncio.create_task(poll_config_loop())
+    yield
+    poller_task.cancel()
+    await storage_client.close()
+
+
+app = FastAPI(title="Sentinel Cloud API", lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -197,3 +224,58 @@ def set_chaos(config: ChaosConfig):
     if config.cpu_burn is not None:
         set_cpu_burn(config.cpu_burn)
     return dict(chaos_state)
+
+
+# ---------------------------------------------------------------------------
+# KV endpoints – quorum reads and writes (P15)
+# ---------------------------------------------------------------------------
+
+@app.put("/kv/{key}")
+async def kv_put(key: str, request: Request):
+    val = ""
+    try:
+        body = await request.json()
+        if isinstance(body, dict):
+            val = str(body.get("value", ""))
+        else:
+            val = str(body)
+    except Exception:
+        raw_body = await request.body()
+        val = raw_body.decode(errors="replace")
+
+    try:
+        result = await storage_client.put(key, val)
+        return result
+    except QuorumNotMet as exc:
+        return Response(
+            status_code=503,
+            content=json.dumps({
+                "error": str(exc),
+                "acks": len(exc.nodes_answered),
+                "nodes_answered": exc.nodes_answered,
+                "quorum_needed": exc.quorum_needed,
+                "quorum_met": False,
+                "served_by": NODE_NAME,
+            }),
+            media_type="application/json",
+        )
+
+
+@app.get("/kv/{key}")
+async def kv_get(key: str):
+    try:
+        result = await storage_client.get(key)
+        return result
+    except QuorumNotMet as exc:
+        return Response(
+            status_code=503,
+            content=json.dumps({
+                "error": str(exc),
+                "acks": len(exc.nodes_answered),
+                "nodes_answered": exc.nodes_answered,
+                "quorum_needed": exc.quorum_needed,
+                "quorum_met": False,
+                "served_by": NODE_NAME,
+            }),
+            media_type="application/json",
+        )
