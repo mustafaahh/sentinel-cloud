@@ -69,6 +69,7 @@ Controller (port 9000):
 - GET /api/scheduler/sample -> readymade sample workload of 20 jobs from 3 tenants
 - GET /api/config/placement -> get placement strategy (spread / binpack) and max nodes per zone
 - POST /api/config/placement -> update placement strategy and max nodes per zone at runtime
+- GET /api/autoscale/forecast -> returns the last 60 seconds of actual and forecast values (rps, cpu, ema_rps, slope_rps, forecast_rps, predicted_cpu)
 - WebSocket /ws message format:
   - On connect: {type: 'snapshot', payload: {nodes: [...], events: [...] (last 50)}}
   - Live stream: {type: 'event', payload: Event} on every event

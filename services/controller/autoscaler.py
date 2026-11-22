@@ -10,7 +10,7 @@ import asyncio
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import logging
-from typing import Any, Awaitable, Callable, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
 
 try:
     from app.scheduler.placement import choose_zone
@@ -19,6 +19,14 @@ except ImportError:
         from scheduler.placement import choose_zone
     except ImportError:
         from .app.scheduler.placement import choose_zone
+
+try:
+    from app.predictor import LoadPredictor, predictor as default_predictor
+except ImportError:
+    try:
+        from predictor import LoadPredictor, predictor as default_predictor
+    except ImportError:
+        from .app.predictor import LoadPredictor, predictor as default_predictor
 import uuid
 
 logger = logging.getLogger("autoscaler")
@@ -37,6 +45,8 @@ class AutoscalerConfig:
     desired_replicas: int = 3
     placement: str = "spread"
     max_nodes_per_zone: int = 4
+    horizon_s: int = 15
+    slope_window_s: int = 10
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -52,6 +62,8 @@ class AutoscalerConfig:
         max_r = data.get("max_replicas", data.get("max", self.max_replicas))
         placement = data.get("placement", self.placement)
         max_nz = data.get("max_nodes_per_zone", self.max_nodes_per_zone)
+        horizon = data.get("horizon_s", self.horizon_s)
+        slope_w = data.get("slope_window_s", self.slope_window_s)
 
         try:
             scale_up = float(scale_up)
@@ -91,6 +103,14 @@ class AutoscalerConfig:
             self.max_nodes_per_zone = int(max_nz)
         except (ValueError, TypeError):
             pass
+        try:
+            self.horizon_s = int(horizon)
+        except (ValueError, TypeError):
+            pass
+        try:
+            self.slope_window_s = int(slope_w)
+        except (ValueError, TypeError):
+            pass
 
         if "desired_replicas" in data:
             des = int(data["desired_replicas"])
@@ -111,6 +131,7 @@ class Autoscaler:
         scale_up_handler: Optional[Callable[[int], Awaitable[None]]] = None,
         scale_down_handler: Optional[Callable[[int], Awaitable[None]]] = None,
         is_recovering: Optional[Callable[[], bool]] = None,
+        predictor: Optional[Any] = None,
     ):
         self.config = config or AutoscalerConfig()
         self.metrics_getter = metrics_getter
@@ -119,6 +140,7 @@ class Autoscaler:
         self.scale_up_handler = scale_up_handler
         self.scale_down_handler = scale_down_handler
         self.is_recovering = is_recovering
+        self.predictor = predictor or default_predictor
 
         self.desired_replicas: int = self.config.desired_replicas
         self.last_action_time: float = 0.0
@@ -139,22 +161,34 @@ class Autoscaler:
 
     def get_avg_cpu(self) -> float:
         """Retrieves the current average CPU of healthy API nodes."""
+        cpu, _ = self.get_metrics_sample()
+        return cpu
+
+    def get_metrics_sample(self) -> Tuple[float, float]:
+        """Retrieves current average CPU and current RPS of healthy API nodes."""
         if not self.metrics_getter:
-            return 0.0
+            return 0.0, 0.0
         try:
             res = self.metrics_getter()
             if isinstance(res, (int, float)):
-                return float(res)
+                return float(res), 0.0
             elif isinstance(res, dict):
-                return float(res.get("cpu_percent", 0.0))
-            return 0.0
+                cpu = float(res.get("cpu_percent", res.get("cpu", 0.0)))
+                rps = float(res.get("rps", 0.0))
+                return cpu, rps
+            return 0.0, 0.0
         except Exception as e:
-            logger.debug("Failed to get average CPU: %s", e)
-            return 0.0
+            logger.debug("Failed to get metrics: %s", e)
+            return 0.0, 0.0
 
     def update_config(self, data: Dict[str, Any]) -> None:
         """Updates configuration and synchronizes desired_replicas."""
         self.config.update(data)
+        if hasattr(self, "predictor") and self.predictor is not None:
+            self.predictor.horizon_s = self.config.horizon_s
+            self.predictor.slope_window_s = self.config.slope_window_s
+            if data.get("reset"):
+                self.predictor.reset()
         if "desired_replicas" in data:
             self.desired_replicas = self.config.desired_replicas
         else:
@@ -164,11 +198,32 @@ class Autoscaler:
             )
             self.config.desired_replicas = self.desired_replicas
 
-    def eval_step(self, avg_cpu: float, now: float) -> Dict[str, Any]:
+        if data.get("reset") or "mode" in data:
+            self.up_counter = 0
+            self.down_counter = 0
+            self.last_action_time = 0.0
+            self.window_cpus.clear()
+
+    def eval_step(
+        self,
+        avg_cpu: float,
+        now: float,
+        current_rps: float = 0.0,
+    ) -> Dict[str, Any]:
         """Evaluates thresholds against CPU metric and elapsed time.
 
         Returns a decision dictionary.
         """
+        # Always update predictor history first so samples are never missed
+        pred_point = None
+        if hasattr(self, "predictor") and self.predictor is not None:
+            pred_point = self.predictor.add_sample(
+                rps=current_rps,
+                cpu=avg_cpu,
+                timestamp=now,
+                horizon_s=self.config.horizon_s,
+            )
+
         # 1. Do nothing while recovery is in progress
         if self.is_recovering and self.is_recovering():
             return {"action": "none", "reason": "recovery_in_progress"}
@@ -189,10 +244,61 @@ class Autoscaler:
 
         # 4. Check mode
         if self.config.mode == "predictive":
-            # Predictive mode is wired later as specified in prompt
-            return {"action": "none", "reason": "predictive_mode"}
+            pred_cpu = pred_point.predicted_cpu if pred_point else avg_cpu
+            fc_rps = pred_point.forecast_rps if pred_point else current_rps
 
-        # 5. Evaluate CPU against thresholds
+            # Scale up when predicted CPU is above scale_up_cpu, even if current CPU is not
+            if pred_cpu > self.config.scale_up_cpu:
+                is_above_90 = (avg_cpu >= 90.0)
+                delta = 2 if is_above_90 else 1
+                target = min(self.config.max_replicas, self.desired_replicas + delta)
+                self.up_counter = 0
+                self.down_counter = 0
+                self.window_cpus.clear()
+                if target > self.desired_replicas:
+                    return {
+                        "action": "scale_up",
+                        "target": target,
+                        "delta": delta,
+                        "avg_cpu": avg_cpu,
+                        "predicted_cpu": pred_cpu,
+                        "forecast_rps": fc_rps,
+                        "reason": f"Predicted CPU {pred_cpu}% > {self.config.scale_up_cpu}% (forecast RPS {fc_rps}, current {avg_cpu}%)",
+                    }
+                else:
+                    return {"action": "none", "reason": "already_at_max"}
+
+            # Scale-down rules stay the same as reactive
+            if avg_cpu < self.config.scale_down_cpu:
+                self.down_counter += 1
+                self.up_counter = 0
+                if self.down_counter >= self.config.down_window_s:
+                    target = max(self.config.min_replicas, self.desired_replicas - 1)
+                    self.up_counter = 0
+                    self.down_counter = 0
+                    if target < self.desired_replicas:
+                        return {
+                            "action": "scale_down",
+                            "target": target,
+                            "delta": -1,
+                            "avg_cpu": avg_cpu,
+                            "reason": f"Average CPU {avg_cpu}% < {self.config.scale_down_cpu}% for {self.config.down_window_s}s",
+                        }
+                    else:
+                        return {"action": "none", "reason": "already_at_min"}
+            else:
+                self.down_counter = 0
+                self.up_counter = 0
+
+            return {
+                "action": "none",
+                "reason": "monitoring_predictive",
+                "predicted_cpu": pred_cpu,
+                "forecast_rps": fc_rps,
+                "avg_cpu": avg_cpu,
+            }
+
+        # 5. Reactive mode: Evaluate CPU against thresholds
         if avg_cpu > self.config.scale_up_cpu:
             self.up_counter += 1
             self.down_counter = 0
@@ -256,8 +362,8 @@ class Autoscaler:
                 import time
                 now = time.time()
 
-            avg_cpu = self.get_avg_cpu()
-            decision = self.eval_step(avg_cpu, now)
+            avg_cpu, current_rps = self.get_metrics_sample()
+            decision = self.eval_step(avg_cpu, now, current_rps=current_rps)
             action = decision.get("action")
 
             if action == "scale_up":

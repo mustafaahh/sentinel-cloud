@@ -144,7 +144,7 @@ async def chaos_and_header_middleware(request: Request, call_next):
 
 @app.get("/health")
 @app.get("/health/")
-def health():
+async def health():
     uptime = time.time() - START_TIME
     is_ready = uptime >= 2.0
     return {
@@ -157,7 +157,7 @@ def health():
 
 @app.get("/whoami")
 @app.get("/whoami/")
-def whoami():
+async def whoami():
     return {
         "node": NODE_NAME,
         "zone": ZONE,

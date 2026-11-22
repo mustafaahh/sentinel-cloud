@@ -19,6 +19,8 @@ autoscale:
   down_window_s: 30
   cooldown_s: 20
   mode: reactive
+  horizon_s: 15
+  slope_window_s: 10
 
 storage:
   n: 3

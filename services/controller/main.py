@@ -253,6 +253,14 @@ def discover_managed_nodes():
         dead_keys = [k for k in list(nodes.keys()) if k not in current_names and not k.startswith("missing-")]
         for k in dead_keys:
             del nodes[k]
+        if dead_keys:
+            remaining_healthy = [n.name for n in nodes.values() if n.state == "healthy"]
+            if remaining_healthy:
+                try:
+                    write_upstreams_conf(UPSTREAMS_PATH, remaining_healthy)
+                    reload_nginx()
+                except Exception as e:
+                    logger.error("Error updating upstreams after pruning dead nodes: %s", e)
     except Exception as e:
         logger.error("Error discovering managed nodes: %s", e)
 
@@ -378,6 +386,9 @@ async def replace_node(failed_node_name: str):
             mttr_s=recover_s,
         )
 
+        if failed_node_name in nodes:
+            del nodes[failed_node_name]
+
 
 def is_recovery_in_progress() -> bool:
     if replacement_lock.locked():
@@ -401,7 +412,8 @@ async def handle_scale_up(target_count: int):
 
         if docker_client:
             try:
-                docker_client.containers.run(
+                await asyncio.to_thread(
+                    docker_client.containers.run,
                     image=image_name,
                     name=new_name,
                     hostname=new_name,
@@ -581,7 +593,7 @@ async def cluster_size_check_loop():
     while True:
         await asyncio.sleep(2.0)
         try:
-            if replacement_lock.locked():
+            if replacement_lock.locked() or autoscaler.is_scaling:
                 continue
 
             failed_candidates = [n.name for n in list(nodes.values()) if n.state == "failed"]
@@ -748,6 +760,9 @@ class AutoscaleConfigBody(BaseModel):
     desired_replicas: Optional[int] = None
     placement: Optional[str] = None
     max_nodes_per_zone: Optional[int] = None
+    horizon_s: Optional[int] = None
+    slope_window_s: Optional[int] = None
+    reset: Optional[bool] = None
 
 
 @app.get("/api/config/autoscale")
@@ -787,6 +802,13 @@ def update_autoscale_config(body: AutoscaleConfigBody):
         }
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
+
+
+@app.get("/api/autoscale/forecast")
+@app.get("/autoscale/forecast")
+def get_autoscale_forecast():
+    """Returns the last 60 seconds of actual and forecast values."""
+    return autoscaler.predictor.get_history(limit=60)
 
 
 class PlacementConfigRequest(BaseModel):
