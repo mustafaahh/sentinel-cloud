@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from prometheus_client import Counter, REGISTRY
 
 # ---------------------------------------------------------------------------
 # Sentinel common – version vectors
@@ -32,6 +33,20 @@ if _container_dir not in sys.path:
 from sentinel_common.versions import compare, merge  # noqa: E402
 
 logger = logging.getLogger("quorum")
+
+
+def _get_or_create_counter(name: str, documentation: str) -> Counter:
+    """Return existing Prometheus counter if already registered, else create one."""
+    existing = REGISTRY._names_to_collectors.get(name)
+    if existing is not None:
+        return existing  # type: ignore[return-value]
+    return Counter(name, documentation)
+
+
+READ_REPAIRS_TOTAL: Counter = _get_or_create_counter(
+    "sentinel_read_repairs_total",
+    "Total number of stale storage copies repaired during quorum reads",
+)
 
 # ---------------------------------------------------------------------------
 # Configuration polling
@@ -87,6 +102,7 @@ class StorageClient:
         self.hosts: list[str] = hosts or [h.strip() for h in raw.split(",") if h.strip()]
         self.node_name: str = node_name or os.environ.get("NODE_NAME", "api-1")
         self._client: httpx.AsyncClient | None = None
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -96,6 +112,9 @@ class StorageClient:
         return self._client
 
     async def close(self) -> None:
+        for task in list(self._bg_tasks):
+            task.cancel()
+        self._bg_tasks.clear()
         if self._client and not self._client.is_closed:
             await self._client.aclose()
 
@@ -119,7 +138,10 @@ class StorageClient:
     async def _read_one(
         self, host: str, key: str, client: httpx.AsyncClient,
     ) -> dict[str, Any] | None:
-        """GET /store/{key} from a single storage node. Returns record or None."""
+        """GET /store/{key} from a single storage node.
+
+        Returns record dict, {'_node': host, '_not_found': True} on 404, or None on error.
+        """
         url = self._node_url(host, f"/store/{key}")
         try:
             resp = await client.get(url)
@@ -127,7 +149,9 @@ class StorageClient:
                 data = resp.json()
                 data["_node"] = host
                 return data
-            return None  # 404 or other error
+            if resp.status_code == 404:
+                return {"_node": host, "_not_found": True}
+            return None
         except Exception:
             return None
 
@@ -171,12 +195,66 @@ class StorageClient:
                     best = rec
         return best
 
+    @staticmethod
+    def _is_older(rec: dict[str, Any], newest: dict[str, Any]) -> bool:
+        """Return True if rec is strictly older than newest (or missing)."""
+        if rec.get("_not_found"):
+            return True
+        rel = compare(newest["version"], rec["version"])
+        if rel == "after":
+            return True
+        if rel == "concurrent" and newest.get("ts", 0) > rec.get("ts", 0):
+            return True
+        return False
+
+    async def _repair_one(
+        self,
+        host: str,
+        key: str,
+        newest: dict[str, Any],
+        client: httpx.AsyncClient,
+    ) -> None:
+        """Background PUT of the newest record to a stale node."""
+        try:
+            res = await self._write_one(
+                host,
+                key,
+                newest["value"],
+                newest["version"],
+                newest["ts"],
+                client,
+            )
+            if res is not None:
+                READ_REPAIRS_TOTAL.inc()
+        except Exception as exc:
+            logger.debug("Read repair failed for %s on %s: %s", key, host, exc)
+
+    def _schedule_read_repairs(
+        self,
+        key: str,
+        newest: dict[str, Any],
+        results: list[dict[str, Any]],
+        missing_nodes: list[str],
+        client: httpx.AsyncClient,
+    ) -> None:
+        """Trigger background PUTs for any node that returned an older version or 404."""
+        stale_hosts = [
+            res["_node"] for res in results if self._is_older(res, newest)
+        ] + missing_nodes
+        for host in stale_hosts:
+            task = asyncio.create_task(self._repair_one(host, key, newest, client))
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+
     # -------------------------------------------------------------------
     # Public API
     # -------------------------------------------------------------------
 
     async def get(self, key: str) -> dict[str, Any]:
         """Read from all N in parallel, wait for R answers, pick newest.
+
+        Triggers background read repair for any node that answered with an
+        older version (or 404).
 
         Returns dict with: value, version, ts, nodes_answered, quorum_met, served_by.
         Raises QuorumNotMet if fewer than R nodes respond.
@@ -189,13 +267,18 @@ class StorageClient:
 
         results: list[dict[str, Any]] = []
         nodes_answered: list[str] = []
+        missing_nodes: list[str] = []
         r_needed = self.R
 
         # Gather all with timeout
         done, _ = await asyncio.wait(tasks, timeout=1.0)
         for fut in done:
             res = fut.result()
-            if res is not None:
+            if res is None:
+                continue
+            if res.get("_not_found"):
+                missing_nodes.append(res["_node"])
+            else:
                 results.append(res)
                 nodes_answered.append(res["_node"])
 
@@ -221,6 +304,8 @@ class StorageClient:
             )
 
         newest = self._pick_newest(results)
+        self._schedule_read_repairs(key, newest, results, missing_nodes, client)
+
         return {
             "key": key,
             "value": newest.get("value"),
@@ -258,7 +343,7 @@ class StorageClient:
         existing: list[dict[str, Any]] = []
         for fut in done:
             res = fut.result()
-            if res is not None:
+            if res is not None and not res.get("_not_found"):
                 existing.append(res)
 
         # Merge all version vectors from existing records

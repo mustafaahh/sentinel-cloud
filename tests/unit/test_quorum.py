@@ -30,7 +30,13 @@ for p in [str(_api_app), str(_common)]:
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from quorum import StorageClient, QuorumNotMet, _quorum_config, get_quorum_config  # noqa: E402
+from quorum import (  # noqa: E402
+    READ_REPAIRS_TOTAL,
+    QuorumNotMet,
+    StorageClient,
+    _quorum_config,
+    get_quorum_config,
+)
 from sentinel_common.versions import compare, merge  # noqa: E402
 
 
@@ -107,7 +113,7 @@ def make_client_with_fakes(
             return None
         rec = node.get(key)
         if rec is None:
-            return None
+            return {"_node": host, "_not_found": True}
         result = dict(rec)
         result["_node"] = host
         return result
@@ -384,3 +390,104 @@ async def test_pick_newest_static():
     ]
     best = StorageClient._pick_newest(records)
     assert best["value"] == "new"
+
+
+# ---------------------------------------------------------------------------
+# Read repair tests (P16)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_read_repair_updates_older_versions():
+    """get() triggers background PUTs to nodes with older versions and increments counter."""
+    nodes = [FakeStorageNode(f"storage-{i}") for i in range(1, 4)]
+    old_ver = {"api-1": 1}
+    new_ver = {"api-1": 2}
+
+    nodes[0].data["k1"] = {"key": "k1", "value": "old", "version": dict(old_ver), "ts": 100.0, "deleted": False}
+    nodes[1].data["k1"] = {"key": "k1", "value": "new", "version": dict(new_ver), "ts": 200.0, "deleted": False}
+    nodes[2].data["k1"] = {"key": "k1", "value": "old", "version": dict(old_ver), "ts": 100.0, "deleted": False}
+
+    before_count = READ_REPAIRS_TOTAL._value.get()
+    client = make_client_with_fakes(nodes)
+    res = await client.get("k1")
+
+    assert res["value"] == "new"
+    # Let background repair tasks execute
+    await asyncio.sleep(0.05)
+
+    assert nodes[0].data["k1"]["value"] == "new"
+    assert nodes[0].data["k1"]["version"] == new_ver
+    assert nodes[2].data["k1"]["value"] == "new"
+    assert nodes[2].data["k1"]["version"] == new_ver
+    assert READ_REPAIRS_TOTAL._value.get() == before_count + 2
+
+
+@pytest.mark.asyncio
+async def test_read_repair_updates_concurrent_older_ts():
+    """Concurrent copy with older ts gets repaired to winning record."""
+    nodes = [FakeStorageNode(f"storage-{i}") for i in range(1, 4)]
+    ver_a = {"api-1": 1}
+    ver_b = {"api-2": 1}
+
+    nodes[0].data["k1"] = {"key": "k1", "value": "val_a", "version": dict(ver_a), "ts": 100.0, "deleted": False}
+    nodes[1].data["k1"] = {"key": "k1", "value": "val_b", "version": dict(ver_b), "ts": 200.0, "deleted": False}
+    nodes[2].data["k1"] = {"key": "k1", "value": "val_b", "version": dict(ver_b), "ts": 200.0, "deleted": False}
+
+    before_count = READ_REPAIRS_TOTAL._value.get()
+    client = make_client_with_fakes(nodes)
+    res = await client.get("k1")
+    assert res["value"] == "val_b"
+
+    await asyncio.sleep(0.05)
+
+    assert nodes[0].data["k1"]["value"] == "val_b"
+    assert nodes[0].data["k1"]["version"] == {"api-1": 1, "api-2": 1}
+    assert READ_REPAIRS_TOTAL._value.get() == before_count + 1
+
+
+@pytest.mark.asyncio
+async def test_read_repair_updates_missing_404_node():
+    """Node that is alive but missing the key (404) receives background repair PUT."""
+    nodes = [FakeStorageNode(f"storage-{i}") for i in range(1, 4)]
+    ver = {"api-1": 1}
+
+    nodes[0].data["k1"] = {"key": "k1", "value": "v1", "version": dict(ver), "ts": 100.0, "deleted": False}
+    nodes[1].data["k1"] = {"key": "k1", "value": "v1", "version": dict(ver), "ts": 100.0, "deleted": False}
+    # nodes[2] does not have k1 at all
+
+    before_count = READ_REPAIRS_TOTAL._value.get()
+    client = make_client_with_fakes(nodes)
+    res = await client.get("k1")
+    assert res["value"] == "v1"
+
+    await asyncio.sleep(0.05)
+
+    assert "k1" in nodes[2].data
+    assert nodes[2].data["k1"]["value"] == "v1"
+    assert nodes[2].data["k1"]["version"] == ver
+    assert READ_REPAIRS_TOTAL._value.get() == before_count + 1
+
+
+@pytest.mark.asyncio
+async def test_read_repair_no_op_when_all_up_to_date():
+    """When all nodes have the newest version, no repairs are sent."""
+    nodes = [FakeStorageNode(f"storage-{i}") for i in range(1, 4)]
+    client = make_client_with_fakes(nodes)
+    await client.put("k1", "v1")
+
+    write_calls = 0
+    orig_write = client._write_one
+
+    async def counting_write(*args, **kwargs):
+        nonlocal write_calls
+        write_calls += 1
+        return await orig_write(*args, **kwargs)
+
+    client._write_one = counting_write
+
+    before_count = READ_REPAIRS_TOTAL._value.get()
+    await client.get("k1")
+    await asyncio.sleep(0.05)
+
+    assert write_calls == 0
+    assert READ_REPAIRS_TOTAL._value.get() == before_count

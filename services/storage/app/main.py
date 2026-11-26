@@ -6,6 +6,7 @@ Environment variables: NODE_NAME, DATA_DIR.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from contextlib import asynccontextmanager
 from typing import Any
@@ -21,6 +22,7 @@ from app.store import (
     db_put,
     init_db,
 )
+from app.sync import _sync_stats, sync_loop
 
 NODE_NAME: str = os.environ.get("NODE_NAME", "storage-1")
 
@@ -28,7 +30,13 @@ NODE_NAME: str = os.environ.get("NODE_NAME", "storage-1")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    sync_task = asyncio.create_task(sync_loop(node_name=NODE_NAME))
     yield
+    sync_task.cancel()
+    try:
+        await sync_task
+    except asyncio.CancelledError:
+        pass
 
 
 app = FastAPI(title="Sentinel Storage Node", lifespan=lifespan)
@@ -65,6 +73,9 @@ async def admin_stats():
         "key_count": db_key_count(),
         "writes": _stats["writes"],
         "ignored_writes": _stats["ignored_writes"],
+        "syncs": _sync_stats["syncs"],
+        "keys_pulled": _sync_stats["keys_pulled"],
+        "keys_pushed": _sync_stats["keys_pushed"],
     }
 
 

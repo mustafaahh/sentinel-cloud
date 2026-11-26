@@ -79,7 +79,7 @@ Storage node (port 7000):
 - GET /store -> list keys with versions; supports ?after_key= and ?limit=
 - GET /store/{key} -> full record (key, value, version vector, ts, deleted) or 404
 - PUT /store/{key} body: {value, version (vector), ts} -> {applied, record}; accepts if incoming version is after or concurrent-but-newer; ignores if older
-- GET /admin/stats -> key_count, writes, ignored_writes, node
+- GET /admin/stats -> key_count, writes, ignored_writes, syncs, keys_pulled, keys_pushed, node
 - WebSocket /ws message format:
   - On connect: {type: 'snapshot', payload: {nodes: [...], events: [...] (last 50)}}
   - Live stream: {type: 'event', payload: Event} on every event
