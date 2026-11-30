@@ -1,7 +1,10 @@
-"""Quorum-aware storage client for Sentinel API nodes (P15).
+"""Quorum-aware storage client for Sentinel API nodes (P15/P16/P17).
 
 Reads and writes across N storage nodes with configurable W (write quorum)
-and R (read quorum) obtained from the controller.
+and R (read quorum) obtained from the controller. Supports:
+- Read repair for stale copies (P16)
+- Partition awareness by side/zone (P17)
+- STRONG (CP) vs RELAXED (AP) consistency modes with hinted handoff (P17)
 """
 
 from __future__ import annotations
@@ -63,13 +66,52 @@ _quorum_config: dict[str, Any] = {
     "mode": "strong",
 }
 
+# Runtime partition state (P17)
+_partition_state: dict[str, Any] = {
+    "active": False,
+    "groups": [],
+}
+
+# In-memory hinted handoff storage for RELAXED mode (P17)
+_hinted_handoff: dict[str, dict[str, Any]] = {}
+
 
 def get_quorum_config() -> dict[str, Any]:
     return dict(_quorum_config)
 
 
+def get_partition_state() -> dict[str, Any]:
+    return dict(_partition_state)
+
+
+def set_partition_state(active: bool, groups: list[list[str]]) -> None:
+    _partition_state["active"] = active
+    _partition_state["groups"] = [list(g) for g in groups]
+
+
+def get_hinted_handoff() -> dict[str, dict[str, Any]]:
+    return dict(_hinted_handoff)
+
+
+def clear_hinted_handoff() -> None:
+    _hinted_handoff.clear()
+
+
+def get_side_for_zone(zone: str | None = None, node_name: str | None = None) -> int:
+    """Assign API node to partition side: group 0 for zone-a/b, group 1 for zone-c."""
+    z = (zone or os.environ.get("ZONE", "")).lower()
+    if z == "zone-c":
+        return 1
+    if z in ("zone-a", "zone-b"):
+        return 0
+    name = (node_name or os.environ.get("NODE_NAME", "")).lower()
+    if name == "api-3":
+        return 1
+    return 0
+
+
 async def poll_config_loop() -> None:
-    """Background task: poll controller for storage config every 2 seconds."""
+    """Background task: poll controller for storage config every second."""
     controller = os.environ.get("CONTROLLER_URL", f"http://{_DEFAULT_CONTROLLER}")
     url = f"{controller}/api/config/storage"
     async with httpx.AsyncClient(timeout=2.0) as client:
@@ -83,7 +125,50 @@ async def poll_config_loop() -> None:
                             _quorum_config[key] = data[key]
             except Exception as exc:
                 logger.debug("Config poll failed: %s", exc)
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(1.0)
+
+
+async def poll_partition_loop() -> None:
+    """Background task: poll controller for network partition state every second (P17)."""
+    controller = os.environ.get("CONTROLLER_URL", f"http://{_DEFAULT_CONTROLLER}")
+    url = f"{controller}/api/partition"
+    async with httpx.AsyncClient(timeout=2.0) as client:
+        while True:
+            try:
+                resp = await client.get(url)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    was_active = _partition_state.get("active", False)
+                    _partition_state["active"] = bool(data.get("active", False))
+                    _partition_state["groups"] = [list(g) for g in data.get("groups", [])]
+                    # If partition just healed and we have buffered hinted handoffs, flush
+                    if was_active and not _partition_state["active"] and _hinted_handoff:
+                        asyncio.create_task(flush_hinted_handoff())
+            except Exception as exc:
+                logger.debug("Partition poll failed: %s", exc)
+            await asyncio.sleep(1.0)
+
+
+async def flush_hinted_handoff(client: StorageClient | None = None) -> int:
+    """Deliver buffered hinted handoff writes to previously unreachable storage nodes."""
+    if not _hinted_handoff:
+        return 0
+    sc = client or StorageClient()
+    http_client = await sc._get_client()
+    flushed = 0
+    for key, item in list(_hinted_handoff.items()):
+        missed = item.get("missed", [])
+        for host in missed:
+            try:
+                res = await sc._write_one(
+                    host, key, item["value"], item["version"], item["ts"], http_client
+                )
+                if res is not None:
+                    flushed += 1
+            except Exception as exc:
+                logger.debug("Hinted handoff delivery failed for %s to %s: %s", key, host, exc)
+        _hinted_handoff.pop(key, None)
+    return flushed
 
 
 # ---------------------------------------------------------------------------
@@ -97,12 +182,33 @@ class StorageClient:
         self,
         hosts: list[str] | None = None,
         node_name: str | None = None,
+        zone: str | None = None,
+        side: int | None = None,
+        allowed_hosts: list[str] | None = None,
     ) -> None:
         raw = os.environ.get("STORAGE_NODES", _DEFAULT_STORAGE_NODES)
         self.hosts: list[str] = hosts or [h.strip() for h in raw.split(",") if h.strip()]
         self.node_name: str = node_name or os.environ.get("NODE_NAME", "api-1")
+        self.zone: str = zone or os.environ.get("ZONE", "zone-a")
+        self.side: int = side if side is not None else get_side_for_zone(self.zone, self.node_name)
+        self._allowed_hosts: list[str] | None = allowed_hosts
         self._client: httpx.AsyncClient | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    @property
+    def effective_hosts(self) -> list[str]:
+        """Return the subset of storage hosts reachable by this coordinator."""
+        if self._allowed_hosts is not None:
+            return [h for h in self.hosts if h in self._allowed_hosts]
+
+        if _partition_state.get("active") and _partition_state.get("groups"):
+            groups = _partition_state["groups"]
+            if self.side < len(groups):
+                my_group = groups[self.side]
+                return [h for h in self.hosts if h in my_group]
+            return []
+
+        return self.hosts
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -144,7 +250,7 @@ class StorageClient:
         """
         url = self._node_url(host, f"/store/{key}")
         try:
-            resp = await client.get(url)
+            resp = await client.get(url, headers={"X-Node": self.node_name})
             if resp.status_code == 200:
                 data = resp.json()
                 data["_node"] = host
@@ -170,7 +276,7 @@ class StorageClient:
         url = self._node_url(host, f"/store/{key}")
         body = {"value": value, "version": version, "ts": ts}
         try:
-            resp = await client.put(url, json=body)
+            resp = await client.put(url, json=body, headers={"X-Node": self.node_name})
             if resp.status_code == 200:
                 data = resp.json()
                 data["_node"] = host
@@ -251,54 +357,66 @@ class StorageClient:
     # -------------------------------------------------------------------
 
     async def get(self, key: str) -> dict[str, Any]:
-        """Read from all N in parallel, wait for R answers, pick newest.
+        """Read from reachable storage nodes, wait for R answers, pick newest.
 
-        Triggers background read repair for any node that answered with an
-        older version (or 404).
-
-        Returns dict with: value, version, ts, nodes_answered, quorum_met, served_by.
-        Raises QuorumNotMet if fewer than R nodes respond.
+        In STRONG mode (CP): raises QuorumNotMet (quorum_unavailable) if < R respond.
+        In RELAXED mode (AP): returns best record with stale=True if < R respond.
         """
         client = await self._get_client()
+        target_hosts = self.effective_hosts
         tasks = [
             asyncio.create_task(self._read_one(host, key, client))
-            for host in self.hosts
+            for host in target_hosts
         ]
 
         results: list[dict[str, Any]] = []
         nodes_answered: list[str] = []
         missing_nodes: list[str] = []
         r_needed = self.R
+        mode = str(_quorum_config.get("mode", "strong")).lower()
 
         # Gather all with timeout
-        done, _ = await asyncio.wait(tasks, timeout=1.0)
-        for fut in done:
-            res = fut.result()
-            if res is None:
-                continue
-            if res.get("_not_found"):
-                missing_nodes.append(res["_node"])
-            else:
-                results.append(res)
-                nodes_answered.append(res["_node"])
+        if tasks:
+            done, _ = await asyncio.wait(tasks, timeout=1.0)
+            for fut in done:
+                res = fut.result()
+                if res is None:
+                    continue
+                if res.get("_not_found"):
+                    missing_nodes.append(res["_node"])
+                else:
+                    results.append(res)
+                    nodes_answered.append(res["_node"])
 
-        # Cancel remaining tasks
-        for t in tasks:
-            if not t.done():
-                t.cancel()
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
 
         quorum_met = len(results) >= r_needed
 
         if not results:
             raise QuorumNotMet(
-                f"No storage nodes responded for key '{key}'",
+                f"quorum_unavailable: No storage nodes responded for key '{key}'",
                 nodes_answered=[],
                 quorum_needed=r_needed,
             )
 
         if not quorum_met:
+            if mode == "relaxed" and len(results) > 0:
+                newest = self._pick_newest(results)
+                return {
+                    "key": key,
+                    "value": newest.get("value"),
+                    "version": newest.get("version"),
+                    "ts": newest.get("ts"),
+                    "acks": len(nodes_answered),
+                    "nodes_answered": nodes_answered,
+                    "quorum_met": False,
+                    "stale": True,
+                    "served_by": self.node_name,
+                }
             raise QuorumNotMet(
-                f"Read quorum not met: got {len(results)}/{r_needed} responses for key '{key}'",
+                f"quorum_unavailable: Read quorum not met: got {len(results)}/{r_needed} responses for key '{key}'",
                 nodes_answered=nodes_answered,
                 quorum_needed=r_needed,
             )
@@ -314,37 +432,32 @@ class StorageClient:
             "acks": len(nodes_answered),
             "nodes_answered": nodes_answered,
             "quorum_met": True,
+            "stale": False,
             "served_by": self.node_name,
         }
 
     async def put(self, key: str, value: str) -> dict[str, Any]:
-        """Write with quorum.
+        """Write with quorum across reachable storage nodes.
 
-        1. Read latest version from all nodes.
-        2. Increment this node's counter in the version vector.
-        3. Write to all N in parallel (1s timeout).
-        4. Succeed when W acknowledge.
-
-        Returns dict with: key, value, version, acks, nodes_answered, quorum_met, served_by.
-        Raises QuorumNotMet if fewer than W nodes acknowledge.
+        In STRONG mode (CP): raises QuorumNotMet (quorum_unavailable) if < W acks.
+        In RELAXED mode (AP): accepts write on reachable nodes, buffers hinted handoff.
         """
         client = await self._get_client()
+        target_hosts = self.effective_hosts
 
-        # Step 1: Read latest version from all nodes
+        # Step 1: Read latest version from reachable nodes
         read_tasks = [
             asyncio.create_task(self._read_one(host, key, client))
-            for host in self.hosts
+            for host in target_hosts
         ]
-        done, _ = await asyncio.wait(read_tasks, timeout=1.0)
-        for t in read_tasks:
-            if not t.done():
-                t.cancel()
-
-        existing: list[dict[str, Any]] = []
-        for fut in done:
-            res = fut.result()
-            if res is not None and not res.get("_not_found"):
-                existing.append(res)
+        if read_tasks:
+            done, _ = await asyncio.wait(read_tasks, timeout=1.0)
+            for t in read_tasks:
+                if not t.done():
+                    t.cancel()
+            existing = [fut.result() for fut in done if fut.result() and not fut.result().get("_not_found")]
+        else:
+            existing = []
 
         # Merge all version vectors from existing records
         if existing:
@@ -358,30 +471,52 @@ class StorageClient:
         merged_version[self.node_name] = merged_version.get(self.node_name, 0) + 1
         ts = time.time()
 
-        # Step 3: Write to all N in parallel
+        # Step 3: Write to reachable nodes in parallel
         write_tasks = [
             asyncio.create_task(
                 self._write_one(host, key, value, merged_version, ts, client)
             )
-            for host in self.hosts
+            for host in target_hosts
         ]
-        done, _ = await asyncio.wait(write_tasks, timeout=1.0)
-        for t in write_tasks:
-            if not t.done():
-                t.cancel()
-
         acks: list[str] = []
-        for fut in done:
-            res = fut.result()
-            if res is not None and res.get("applied", False):
-                acks.append(res["_node"])
+        if write_tasks:
+            done, _ = await asyncio.wait(write_tasks, timeout=1.0)
+            for t in write_tasks:
+                if not t.done():
+                    t.cancel()
+            for fut in done:
+                res = fut.result()
+                if res is not None and res.get("applied", False):
+                    acks.append(res["_node"])
 
         w_needed = self.W
         quorum_met = len(acks) >= w_needed
+        mode = str(_quorum_config.get("mode", "strong")).lower()
 
         if not quorum_met:
+            if mode == "relaxed" and len(acks) > 0:
+                missed = [h for h in self.hosts if h not in acks]
+                _hinted_handoff[key] = {
+                    "key": key,
+                    "value": value,
+                    "version": merged_version,
+                    "ts": ts,
+                    "missed": missed,
+                }
+                return {
+                    "key": key,
+                    "value": value,
+                    "version": merged_version,
+                    "ts": ts,
+                    "acks": len(acks),
+                    "nodes_answered": acks,
+                    "quorum_met": False,
+                    "stale": True,
+                    "hinted_handoff": len(missed),
+                    "served_by": self.node_name,
+                }
             raise QuorumNotMet(
-                f"Write quorum not met: got {len(acks)}/{w_needed} acks for key '{key}'",
+                f"quorum_unavailable: Write quorum not met: got {len(acks)}/{w_needed} acks for key '{key}'",
                 nodes_answered=acks,
                 quorum_needed=w_needed,
             )
@@ -394,6 +529,7 @@ class StorageClient:
             "acks": len(acks),
             "nodes_answered": acks,
             "quorum_met": True,
+            "stale": False,
             "served_by": self.node_name,
         }
 

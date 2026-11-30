@@ -206,11 +206,37 @@ def test_501_unsupported_actions(tmp_path):
     async def _run():
         engine, _, _, _, _ = make_test_setup(tmp_path)
 
-        for act in ["partition_storage", "heal_partition", "kill_storage", "kill_chunk"]:
+        for act in ["kill_storage", "kill_chunk"]:
             with pytest.raises(HTTPException) as exc:
                 await engine.apply(act)
             assert exc.value.status_code == 501
             assert "not built yet" in exc.value.detail
+
+    asyncio.run(_run())
+
+
+def test_partition_storage_and_heal_actions(tmp_path):
+    async def _run():
+        storage_calls = []
+
+        async def fake_storage_post(node: str, payload: dict):
+            storage_calls.append({"node": node, "payload": payload})
+
+        engine, bus, _, _, _ = make_test_setup(tmp_path)
+        engine.storage_poster = fake_storage_post
+
+        # Apply partition
+        res = await engine.apply("partition_storage", {
+            "groups": [["storage-1", "storage-2"], ["storage-3"]],
+            "duration_s": 0.5,
+        })
+        assert res["status"] == "applied"
+        assert res["groups"] == [["storage-1", "storage-2"], ["storage-3"]]
+        assert len(storage_calls) >= 3
+
+        # Heal partition
+        heal_res = await engine.apply("heal_partition")
+        assert heal_res["status"] == "healed"
 
     asyncio.run(_run())
 

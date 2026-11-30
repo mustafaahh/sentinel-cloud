@@ -1,4 +1,4 @@
-"""Sentinel Storage Node – FastAPI entry point (P14).
+"""Sentinel Storage Node – FastAPI entry point (P14/P16/P17).
 
 SQLite-backed versioned key-value store. Wraps the pure-Python store module.
 Environment variables: NODE_NAME, DATA_DIR.
@@ -11,7 +11,8 @@ import os
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app.store import (
@@ -22,9 +23,15 @@ from app.store import (
     db_put,
     init_db,
 )
-from app.sync import _sync_stats, sync_loop
+from app.sync import _sync_stats, set_blocked_peers, sync_loop
 
 NODE_NAME: str = os.environ.get("NODE_NAME", "storage-1")
+
+_blocked_nodes: set[str] = set()
+
+
+def get_blocked_nodes() -> set[str]:
+    return set(_blocked_nodes)
 
 
 @asynccontextmanager
@@ -43,6 +50,23 @@ app = FastAPI(title="Sentinel Storage Node", lifespan=lifespan)
 
 
 # ---------------------------------------------------------------------------
+# Partition middleware: refuse requests from blocked peers with HTTP 503
+# ---------------------------------------------------------------------------
+
+@app.middleware("http")
+async def partition_filter_middleware(request: Request, call_next):
+    # Only filter store endpoints
+    if request.url.path.startswith("/store"):
+        caller = request.headers.get("X-Node") or request.headers.get("X-From-Node")
+        if caller and caller in _blocked_nodes:
+            return JSONResponse(
+                status_code=503,
+                content={"error": f"Node {NODE_NAME} partitioned from {caller}"},
+            )
+    return await call_next(request)
+
+
+# ---------------------------------------------------------------------------
 # Pydantic models
 # ---------------------------------------------------------------------------
 
@@ -55,6 +79,10 @@ class PutRequest(BaseModel):
 class PutResponse(BaseModel):
     applied: bool
     record: dict[str, Any]
+
+
+class PartitionRequest(BaseModel):
+    blocked: list[str] = []
 
 
 # ---------------------------------------------------------------------------
@@ -77,6 +105,19 @@ async def admin_stats():
         "keys_pulled": _sync_stats["keys_pulled"],
         "keys_pushed": _sync_stats["keys_pushed"],
     }
+
+
+@app.post("/admin/partition")
+async def set_partition_config(body: PartitionRequest):
+    global _blocked_nodes
+    _blocked_nodes = set(body.blocked)
+    set_blocked_peers(_blocked_nodes)
+    return {"node": NODE_NAME, "blocked": list(_blocked_nodes)}
+
+
+@app.get("/admin/partition")
+async def get_partition_config():
+    return {"node": NODE_NAME, "blocked": list(_blocked_nodes)}
 
 
 @app.get("/store")

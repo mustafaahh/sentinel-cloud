@@ -98,6 +98,10 @@ chaos_engine = ChaosEngine(
     node_getter=lambda: nodes,
     event_bus=event_bus,
     docker_client=docker_client,
+    storage_poster=lambda node, payload: asyncio.create_task(
+        _send_storage_partition(node, payload)
+    ),
+    partition_notifier=_apply_partition_to_nodes,
 )
 
 metrics_collector = MetricsCollector(
@@ -706,6 +710,49 @@ def get_events(limit: int = Query(default=100, ge=1, le=1000)):
     return event_bus.store.get_last(limit)[::-1]
 
 
+class EventCreate(BaseModel):
+    type: str
+    message: str
+    severity: Optional[str] = "info"
+    node: Optional[str] = None
+    data: Optional[Dict[str, Any]] = None
+
+
+@app.post("/api/events")
+@app.post("/events")
+def post_event(evt: EventCreate):
+    event = add_event(
+        event_type=evt.type,
+        node=evt.node,
+        message=evt.message,
+        severity=evt.severity,
+        **(evt.data or {}),
+    )
+    return event
+
+
+@app.api_route("/api/proxy/{target}/{subpath:path}", methods=["GET", "POST", "PUT", "DELETE"])
+async def proxy_to_node(target: str, subpath: str, request: Request):
+    """Convenience forwarder for tools/tests talking to internal containers."""
+    import httpx as _httpx
+    from fastapi import Response as _Response
+    port = 7000 if target.startswith("storage") else 8000
+    url = f"http://{target}:{port}/{subpath}"
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "content-length")}
+    body = await request.body()
+    params = dict(request.query_params)
+    try:
+        async with _httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.request(request.method, url, headers=headers, content=body, params=params)
+            return _Response(
+                content=resp.content,
+                status_code=resp.status_code,
+                media_type=resp.headers.get("content-type"),
+            )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Proxy error connecting to {target}: {e}")
+
+
 @app.post("/api/nodes/{name}/kill")
 @app.post("/nodes/{name}/kill")
 def kill_node(name: str):
@@ -861,6 +908,56 @@ def update_placement_config(req: PlacementConfigRequest):
 
 # Loaded from config.yaml defaults; mutable via POST
 _storage_config: dict[str, Any] = {"n": 3, "w": 2, "r": 2, "mode": "strong"}
+
+# ---------------------------------------------------------------------------
+# Partition state (P17)
+# ---------------------------------------------------------------------------
+try:
+    from partition_state import (  # noqa: E402
+        get_partition,
+        set_partition as _ps_set_partition,
+        clear_partition as _ps_clear_partition,
+        get_blocked_for as _ps_get_blocked_for,
+    )
+except ImportError:
+    from app.partition_state import (  # type: ignore[no-redef]
+        get_partition,
+        set_partition as _ps_set_partition,
+        clear_partition as _ps_clear_partition,
+        get_blocked_for as _ps_get_blocked_for,
+    )
+
+
+async def _send_storage_partition(node: str, payload: dict) -> None:
+    """POST partition config to a storage node's /admin/partition endpoint."""
+    import httpx as _httpx
+    url = f"http://{node}:7000/admin/partition"
+    try:
+        async with _httpx.AsyncClient(timeout=2.0) as client:
+            await client.post(url, json=payload)
+    except Exception as e:
+        logger.warning("Failed to send partition config to storage %s: %s", node, e)
+
+
+async def _apply_partition_to_nodes(groups: list, duration_s: float) -> None:
+    """Update partition state and notify all storage nodes of their blocked peers."""
+    if not groups:
+        _ps_clear_partition()
+        for node in ("storage-1", "storage-2", "storage-3"):
+            await _send_storage_partition(node, {"blocked": []})
+        return
+    _ps_set_partition(groups, float(duration_s))
+    all_nodes = list({n for g in groups for n in g} | {"storage-1", "storage-2", "storage-3"})
+    for node in all_nodes:
+        blocked = _ps_get_blocked_for(node, groups)
+        await _send_storage_partition(node, {"blocked": blocked})
+
+
+@app.get("/api/partition")
+@app.get("/partition")
+def get_partition_state():
+    return get_partition()
+
 
 # Try to load storage section from config.yaml (simple regex, no pyyaml needed)
 try:

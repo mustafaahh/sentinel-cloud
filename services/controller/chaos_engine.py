@@ -23,8 +23,6 @@ except ImportError:
 logger = logging.getLogger("chaos_engine")
 
 UNSUPPORTED_ACTIONS = {
-    "partition_storage",
-    "heal_partition",
     "kill_storage",
     "kill_chunk",
 }
@@ -36,6 +34,8 @@ SUPPORTED_ACTIONS = {
     "cpu_stress",
     "spike",
     "recover_all",
+    "partition_storage",
+    "heal_partition",
 }
 
 
@@ -49,14 +49,19 @@ class ChaosEngine:
         docker_client: Optional[Any] = None,
         http_poster: Optional[Callable[[str, Dict[str, Any]], Awaitable[None]]] = None,
         loadgen_runner: Optional[Callable[..., Awaitable[Dict[str, Any]]]] = None,
+        storage_poster: Optional[Callable[[str, Dict[str, Any]], Awaitable[None]]] = None,
+        partition_notifier: Optional[Callable[[list, float], Awaitable[None]]] = None,
     ):
         self.node_getter = node_getter
         self.event_bus = event_bus
         self.docker_client = docker_client
         self.http_poster = http_poster or self._default_http_post
         self.loadgen_runner = loadgen_runner
+        self.storage_poster = storage_poster or self._default_storage_post
+        self.partition_notifier = partition_notifier
         self._active_faults: Dict[str, Dict[str, Any]] = {}
         self._tasks: Dict[str, asyncio.Task] = {}
+        self._partition_timer_task: Optional[asyncio.Task] = None
 
     async def _default_http_post(self, node: str, payload: Dict[str, Any]) -> None:
         url = f"http://{node}:8000/chaos"
@@ -66,6 +71,15 @@ class ChaosEngine:
                 await client.post(url, json=payload)
         except Exception as e:
             logger.warning("Failed to dispatch chaos config to %s: %s", node, e)
+
+    async def _default_storage_post(self, node: str, payload: Dict[str, Any]) -> None:
+        url = f"http://{node}:7000/admin/partition"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                await client.post(url, json=payload)
+        except Exception as e:
+            logger.warning("Failed to dispatch partition config to storage %s: %s", node, e)
 
     def get_api_nodes(self) -> Dict[str, Any]:
         """Returns all registered nodes with role 'api'."""
@@ -126,6 +140,10 @@ class ChaosEngine:
             return await self._apply_drop(body, duration_s)
         elif action == "cpu_stress":
             return await self._apply_cpu_stress(body, duration_s)
+        elif action == "partition_storage":
+            return await self._apply_partition_storage(body)
+        elif action == "heal_partition":
+            return await self._apply_heal_partition()
 
         raise HTTPException(status_code=404, detail=f"Unhandled action {action}")
 
@@ -412,6 +430,91 @@ class ChaosEngine:
         except Exception as e:
             logger.error("Error in chaos timer revert for %s: %s", fault_id, e)
 
+    async def _apply_partition_state(self, groups: List[List[str]], duration_s: float) -> None:
+        """Apply partition state module and notify each storage node of its blocked peers."""
+        try:
+            try:
+                from partition_state import set_partition, get_blocked_for
+            except ImportError:
+                from app.partition_state import set_partition, get_blocked_for
+
+            set_partition(groups, duration_s)
+            all_nodes = [n for g in groups for n in g]
+            for node in all_nodes:
+                blocked = get_blocked_for(node)
+                await self.storage_poster(node, {"blocked": blocked})
+        except Exception as e:
+            logger.warning("Failed to apply partition state: %s", e)
+
+    async def _apply_partition_storage(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """Inject a network partition between storage node groups."""
+        groups = body.get("groups")
+        if not groups or not isinstance(groups, list):
+            raise HTTPException(status_code=422, detail="'groups' must be a non-empty list of lists")
+        for g in groups:
+            if not isinstance(g, list):
+                raise HTTPException(status_code=422, detail="Each group must be a list of node name strings")
+
+        duration_s = float(body.get("duration_s", 30))
+
+        if self.partition_notifier is not None:
+            await self.partition_notifier(groups, duration_s)
+        else:
+            await self._apply_partition_state(groups, duration_s)
+
+        self._emit_event(
+            "partition_started",
+            f"Network partition started: groups={groups}, duration={duration_s}s",
+            node=None,
+            data={"groups": groups, "duration_s": duration_s},
+        )
+
+        # Cancel any existing partition timer
+        if self._partition_timer_task and not self._partition_timer_task.done():
+            self._partition_timer_task.cancel()
+
+        async def _auto_heal() -> None:
+            try:
+                await asyncio.sleep(duration_s)
+                await self._apply_heal_partition()
+            except asyncio.CancelledError:
+                pass
+
+        self._partition_timer_task = asyncio.create_task(_auto_heal())
+
+        return {"status": "applied", "groups": groups, "duration_s": duration_s}
+
+    async def _apply_heal_partition(self) -> Dict[str, Any]:
+        """Remove any active network partition."""
+        if self._partition_timer_task and not self._partition_timer_task.done():
+            self._partition_timer_task.cancel()
+        self._partition_timer_task = None
+
+        if self.partition_notifier is not None:
+            await self.partition_notifier([], 0)
+        else:
+            try:
+                try:
+                    from partition_state import clear_partition
+                except ImportError:
+                    from app.partition_state import clear_partition
+                clear_partition()
+                for node in ["storage-1", "storage-2", "storage-3"]:
+                    try:
+                        await self.storage_poster(node, {"blocked": []})
+                    except Exception:
+                        pass
+            except Exception as e:
+                logger.warning("Failed to clear partition state: %s", e)
+
+        self._emit_event(
+            "partition_healed",
+            "Network partition healed",
+            node=None,
+            data={},
+        )
+        return {"status": "healed"}
+
     async def _apply_recover_all(self) -> Dict[str, Any]:
         for task in self._tasks.values():
             task.cancel()
@@ -433,6 +536,9 @@ class ChaosEngine:
         reset_payload = {"delay_ms": 0, "drop_pct": 0.0, "cpu_burn": False}
         for node in api_nodes.keys():
             await self.http_poster(node, reset_payload)
+
+        # Also heal any active partition
+        await self._apply_heal_partition()
 
         self._emit_event(
             "chaos_ended",

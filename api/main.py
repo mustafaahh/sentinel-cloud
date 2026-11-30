@@ -22,7 +22,13 @@ sys.path.insert(0, os.path.dirname(__file__))
 _local_quorum = os.path.join(os.path.dirname(__file__), "..", "services", "api", "app")
 if os.path.exists(_local_quorum):
     sys.path.insert(0, os.path.abspath(_local_quorum))
-from quorum import StorageClient, QuorumNotMet, poll_config_loop, get_quorum_config  # noqa: E402
+from quorum import (  # noqa: E402
+    QuorumNotMet,
+    StorageClient,
+    get_quorum_config,
+    poll_config_loop,
+    poll_partition_loop,
+)
 
 NODE_NAME = os.getenv("NODE_NAME", "api-unknown")
 ZONE = os.getenv("ZONE", "zone-unknown")
@@ -108,15 +114,17 @@ class KvPutBody(BaseModel):
 
 
 # Quorum storage client (singleton)
-storage_client = StorageClient(node_name=NODE_NAME)
+storage_client = StorageClient(node_name=NODE_NAME, zone=ZONE)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Start background config poller
+    # Start background config and partition pollers
     poller_task = asyncio.create_task(poll_config_loop())
+    partition_task = asyncio.create_task(poll_partition_loop())
     yield
     poller_task.cancel()
+    partition_task.cancel()
     await storage_client.close()
 
 
@@ -250,7 +258,8 @@ async def kv_put(key: str, request: Request):
         return Response(
             status_code=503,
             content=json.dumps({
-                "error": str(exc),
+                "error": "quorum_unavailable",
+                "detail": str(exc),
                 "acks": len(exc.nodes_answered),
                 "nodes_answered": exc.nodes_answered,
                 "quorum_needed": exc.quorum_needed,
@@ -270,7 +279,8 @@ async def kv_get(key: str):
         return Response(
             status_code=503,
             content=json.dumps({
-                "error": str(exc),
+                "error": "quorum_unavailable",
+                "detail": str(exc),
                 "acks": len(exc.nodes_answered),
                 "nodes_answered": exc.nodes_answered,
                 "quorum_needed": exc.quorum_needed,

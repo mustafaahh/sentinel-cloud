@@ -1,7 +1,8 @@
-"""Anti-entropy background synchronization for Sentinel Storage Node (P16).
+"""Anti-entropy background synchronization for Sentinel Storage Node (P16/P17).
 
 Periodically picks one peer storage node, pulls its paged key/version list,
 and pulls newer keys from the peer or pushes newer local keys to the peer.
+Detects concurrent write conflicts after network partitions and emits conflict events.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ import os
 import random
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
@@ -53,6 +54,30 @@ _sync_stats: dict[str, int] = {
     "keys_pulled": 0,
     "keys_pushed": 0,
 }
+
+# Blocked peers due to network partitions (P17)
+_blocked_peers: set[str] = set()
+
+# Conflict callbacks (useful for unit tests)
+_conflict_callbacks: list[Callable[[dict[str, Any]], None]] = []
+
+
+def set_blocked_peers(peers: set[str] | list[str]) -> None:
+    """Set the collection of peer node names to skip during partition."""
+    global _blocked_peers
+    _blocked_peers = set(peers)
+
+
+def get_blocked_peers() -> set[str]:
+    return set(_blocked_peers)
+
+
+def add_conflict_callback(cb: Callable[[dict[str, Any]], None]) -> None:
+    _conflict_callbacks.append(cb)
+
+
+def clear_conflict_callbacks() -> None:
+    _conflict_callbacks.clear()
 
 
 def get_sync_stats() -> dict[str, int]:
@@ -139,7 +164,10 @@ class AntiEntropySyncer:
         return f"http://{host}:{self._storage_port}{path}"
 
     def _make_client(self) -> httpx.AsyncClient:
-        kwargs: dict[str, Any] = {"timeout": httpx.Timeout(2.0, connect=0.5)}
+        kwargs: dict[str, Any] = {
+            "timeout": httpx.Timeout(2.0, connect=0.5),
+            "headers": {"X-Node": self.node_name},
+        }
         if self._transport is not None:
             kwargs["transport"] = self._transport
         return httpx.AsyncClient(**kwargs)
@@ -219,10 +247,44 @@ class AntiEntropySyncer:
             logger.debug("Failed to push key %s to %s: %s", key, peer, exc)
             return False
 
+    async def _publish_conflict_event(
+        self, key: str, val1: str, val2: str, client: httpx.AsyncClient,
+    ) -> None:
+        """Publish a conflict event when two partitioned sides wrote the same key."""
+        evt_data = {
+            "key": key,
+            "values": [val1, val2],
+            "both_values": [val1, val2],
+            "local_value": val1,
+            "peer_value": val2,
+        }
+        for cb in list(_conflict_callbacks):
+            try:
+                cb(evt_data)
+            except Exception:
+                pass
+
+        controller = os.environ.get("CONTROLLER_URL", "http://controller:9000")
+        url = f"{controller}/api/events"
+        payload = {
+            "type": "conflict",
+            "severity": "warning",
+            "node": self.node_name,
+            "message": f"Conflict detected on key '{key}': resolved by higher timestamp",
+            "data": evt_data,
+        }
+        try:
+            await client.post(url, json=payload, timeout=2.0)
+        except Exception as exc:
+            logger.debug("Failed to post conflict event to controller: %s", exc)
+
     async def sync_with_peer(
         self, peer: str, client: httpx.AsyncClient | None = None,
     ) -> dict[str, int]:
         """Synchronize local store with a single peer node."""
+        if peer in _blocked_peers:
+            return {"synced": 0, "pulled": 0, "pushed": 0}
+
         own_client = client is None
         http_client = self._make_client() if own_client else client
         try:
@@ -237,13 +299,33 @@ class AntiEntropySyncer:
             pulled = 0
             pushed = 0
             for key in sorted(set(peer_map.keys()) | set(local_map.keys())):
-                action = _compare_entries(local_map.get(key), peer_map.get(key))
+                p_entry = peer_map.get(key)
+                l_entry = local_map.get(key)
+                action = _compare_entries(l_entry, p_entry)
+                is_conflict = (
+                    l_entry is not None
+                    and p_entry is not None
+                    and compare(p_entry["version"], l_entry["version"]) == "concurrent"
+                )
+
                 if action == "pull":
+                    local_val = (db_get(key, db_path=self.db_path) or {}).get("value", "")
                     if await self._pull_key(peer, key, http_client):
                         pulled += 1
+                        if is_conflict:
+                            peer_val = (db_get(key, db_path=self.db_path) or {}).get("value", "")
+                            await self._publish_conflict_event(key, local_val, peer_val, http_client)
                 elif action == "push":
+                    local_val = (db_get(key, db_path=self.db_path) or {}).get("value", "")
                     if await self._push_key(peer, key, http_client):
                         pushed += 1
+                        if is_conflict:
+                            try:
+                                peer_rec = await http_client.get(self._node_url(peer, f"/store/{key}"))
+                                peer_val = peer_rec.json().get("value", "") if peer_rec.status_code == 200 else ""
+                            except Exception:
+                                peer_val = ""
+                            await self._publish_conflict_event(key, local_val, peer_val, http_client)
 
             _sync_stats["syncs"] += 1
             _sync_stats["keys_pulled"] += pulled
@@ -254,10 +336,11 @@ class AntiEntropySyncer:
                 await http_client.aclose()
 
     def _pick_peer(self) -> str | None:
-        if not self.peers:
+        available = [p for p in self.peers if p not in _blocked_peers]
+        if not available:
             return None
-        peer = self.peers[self._peer_idx % len(self.peers)]
-        self._peer_idx = (self._peer_idx + 1) % len(self.peers)
+        peer = available[self._peer_idx % len(available)]
+        self._peer_idx = (self._peer_idx + 1) % len(available)
         return peer
 
     async def sync_once(self, client: httpx.AsyncClient | None = None) -> dict[str, int]:

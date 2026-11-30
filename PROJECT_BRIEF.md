@@ -61,7 +61,7 @@ API service (port 8000):
 Controller (port 9000): 
 - GET /api/nodes, GET /api/nodes/{name}, POST /api/nodes/{name}/kill 
 - GET /api/events?limit=100, WebSocket /ws (pushes every event and node change) 
-- POST /api/chaos/{action} -> apply chaos action: kill_api, delay, drop, cpu_stress, spike, recover_all (stubbed 501: partition_storage, heal_partition, kill_storage, kill_chunk)
+- POST /api/chaos/{action} -> apply chaos action: kill_api, delay, drop, cpu_stress, spike, recover_all, partition_storage, heal_partition (stubbed 501: kill_storage, kill_chunk)
 - GET /api/chaos/active -> list active chaos faults with seconds remaining
 - GET /api/metrics/summary -> latest aggregated metrics summary (rps, error_rate, p50, p95, p99, cpu_percent, healthy_nodes)
 - GET /api/metrics/history?seconds=120 -> list of metrics summary points for the given past seconds (max 600)
@@ -74,12 +74,15 @@ Controller (port 9000):
 - GET /api/autoscale/forecast -> returns the last 60 seconds of actual and forecast values (rps, cpu, ema_rps, slope_rps, forecast_rps, predicted_cpu)
 - GET /api/config/storage -> read storage quorum configuration (n, w, r, mode)
 - POST /api/config/storage -> update storage quorum configuration at runtime
+- GET /api/partition -> get active storage network partition state and groups
 Storage node (port 7000):
 - GET /health -> status, node
 - GET /store -> list keys with versions; supports ?after_key= and ?limit=
 - GET /store/{key} -> full record (key, value, version vector, ts, deleted) or 404
 - PUT /store/{key} body: {value, version (vector), ts} -> {applied, record}; accepts if incoming version is after or concurrent-but-newer; ignores if older
 - GET /admin/stats -> key_count, writes, ignored_writes, syncs, keys_pulled, keys_pushed, node
+- POST /admin/partition -> configure blocked peer nodes during network partition
+- GET /admin/partition -> retrieve current blocked peer node configuration
 - WebSocket /ws message format:
   - On connect: {type: 'snapshot', payload: {nodes: [...], events: [...] (last 50)}}
   - Live stream: {type: 'event', payload: Event} on every event
