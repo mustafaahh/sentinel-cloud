@@ -23,12 +23,12 @@ except ImportError:
 logger = logging.getLogger("chaos_engine")
 
 UNSUPPORTED_ACTIONS = {
-    "kill_storage",
     "kill_chunk",
 }
 
 SUPPORTED_ACTIONS = {
     "kill_api",
+    "kill_storage",
     "delay",
     "drop",
     "cpu_stress",
@@ -81,14 +81,22 @@ class ChaosEngine:
         except Exception as e:
             logger.warning("Failed to dispatch partition config to storage %s: %s", node, e)
 
-    def get_api_nodes(self) -> Dict[str, Any]:
-        """Returns all registered nodes with role 'api'."""
+    def _get_nodes_by_role(self, role: str) -> Dict[str, Any]:
+        """Returns all registered nodes matching ``role``."""
         all_nodes = self.node_getter()
         return {
             name: node
             for name, node in all_nodes.items()
-            if getattr(node, "role", "api") == "api"
+            if getattr(node, "role", "api") == role
         }
+
+    def get_api_nodes(self) -> Dict[str, Any]:
+        """Returns all registered nodes with role 'api'."""
+        return self._get_nodes_by_role("api")
+
+    def get_storage_nodes(self) -> Dict[str, Any]:
+        """Returns all registered nodes with role 'storage'."""
+        return self._get_nodes_by_role("storage")
 
     def get_active(self) -> List[Dict[str, Any]]:
         """Lists active faults with seconds remaining."""
@@ -129,7 +137,9 @@ class ChaosEngine:
                 raise HTTPException(status_code=422, detail="Invalid duration_s")
 
         if action == "kill_api":
-            return await self._apply_kill_api(body.get("node"))
+            return await self._kill_node_by_role(body.get("node"), "api", "API", "kill_api")
+        elif action == "kill_storage":
+            return await self._kill_node_by_role(body.get("node"), "storage", "storage", "kill_storage")
         elif action == "recover_all":
             return await self._apply_recover_all()
         elif action == "spike":
@@ -147,32 +157,37 @@ class ChaosEngine:
 
         raise HTTPException(status_code=404, detail=f"Unhandled action {action}")
 
-    async def _apply_kill_api(self, target_node: Optional[str]) -> Dict[str, Any]:
-        api_nodes = self.get_api_nodes()
+    async def _kill_node_by_role(
+        self, target_node: Optional[str], role: str, label: str, action: str
+    ) -> Dict[str, Any]:
+        role_nodes = self._get_nodes_by_role(role)
         if not target_node:
-            healthy = [n for n, s in api_nodes.items() if getattr(s, "state", "") == "healthy"]
+            healthy = [n for n, s in role_nodes.items() if getattr(s, "state", "") == "healthy"]
             if not healthy:
-                raise HTTPException(status_code=422, detail="No healthy API nodes available to kill")
+                raise HTTPException(status_code=422, detail=f"No healthy {label} nodes available to kill")
             target_node = random.choice(healthy)
-        else:
-            if target_node not in api_nodes:
-                raise HTTPException(status_code=422, detail=f"API node {target_node} not found")
+        elif target_node not in role_nodes:
+            raise HTTPException(status_code=422, detail=f"{label} node {target_node} not found")
 
         if self.docker_client:
             try:
-                container = self.docker_client.containers.get(target_node)
-                container.stop()
+                container = await asyncio.to_thread(self.docker_client.containers.get, target_node)
+                await asyncio.to_thread(container.stop)
             except Exception as e:
                 logger.error("Failed to stop container %s: %s", target_node, e)
                 raise HTTPException(status_code=500, detail=str(e))
 
+        node_obj = role_nodes.get(target_node)
+        if node_obj is not None and hasattr(node_obj, "kill_time"):
+            node_obj.kill_time = time.time()
+
         self._emit_event(
             "chaos_started",
-            f"Killed API node {target_node}",
+            f"Killed {label} node {target_node}",
             node=target_node,
-            data={"action": "kill_api", "node": target_node},
+            data={"action": action, "node": target_node},
         )
-        return {"status": "applied", "action": "kill_api", "node": target_node}
+        return {"status": "applied", "action": action, "node": target_node}
 
     async def _apply_spike(self, body: Dict[str, Any]) -> Dict[str, Any]:
         rps = body.get("rps", 100)

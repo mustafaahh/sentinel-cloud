@@ -20,27 +20,31 @@ from pydantic import BaseModel
 
 from autoscaler import Autoscaler, AutoscalerConfig
 from chaos_engine import ChaosEngine
-from detector import evaluate_step, failure_detector
+from detector import check_node_health, evaluate_step, failure_detector
 from event_bus import event_bus, make_event
 from metrics_collector import MetricsCollector
 from upstreams import write_upstreams_conf
 
 try:
     from checker import checker
+    from docker_manager import set_docker_client, start_storage
     from storage_lab import (
         execute_test_write,
         fetch_all_storage_records,
         fetch_storage_key,
         fetch_storage_overview,
     )
+    from storage_recovery import StorageRecoveryManager
 except ImportError:
     from app.checker import checker  # type: ignore[no-redef]
+    from app.docker_manager import set_docker_client, start_storage  # type: ignore[no-redef]
     from app.storage_lab import (  # type: ignore[no-redef]
         execute_test_write,
         fetch_all_storage_records,
         fetch_storage_key,
         fetch_storage_overview,
     )
+    from app.storage_recovery import StorageRecoveryManager  # type: ignore[no-redef]
 
 try:
     from app.scheduler.placement import (
@@ -94,6 +98,8 @@ except Exception as err:
     logger.error("Could not connect to Docker: %s", err)
     docker_client = None
 
+set_docker_client(docker_client)
+
 
 @dataclass
 class NodeState:
@@ -127,6 +133,32 @@ chaos_engine = ChaosEngine(
 metrics_collector = MetricsCollector(
     node_getter=lambda: nodes,
 )
+
+
+async def _check_storage_health_async(name: str) -> tuple[bool, bool, float]:
+    return await asyncio.to_thread(check_node_health, name, "storage")
+
+
+async def _sync_partition_for_storage(node_name: str) -> None:
+    part = get_partition()
+    if part.get("active") and part.get("groups"):
+        blocked = _ps_get_blocked_for(node_name, part["groups"])
+        await _send_storage_partition(node_name, {"blocked": blocked})
+
+
+storage_recovery = StorageRecoveryManager(
+    node_getter=lambda: nodes,
+    event_adder=lambda **kw: add_event(**kw),
+    node_notifier=lambda n: notify_node_changed(n),
+    start_storage_fn=lambda name, zone: asyncio.to_thread(start_storage, name, zone),
+    health_checker=_check_storage_health_async,
+    partition_syncer=_sync_partition_for_storage,
+)
+
+
+async def replace_storage_node(failed_node_name: str) -> bool:
+    """Recover a single failed storage node while preserving its named volume."""
+    return await storage_recovery.recover(failed_node_name)
 
 
 def node_to_dict(n: NodeState) -> dict:
@@ -232,37 +264,16 @@ def get_next_free_node_name() -> str:
 
 
 def sync_upstreams():
-    """Syncs current healthy nodes to upstreams.conf."""
-    healthy_servers = [n.name for n in nodes.values() if n.state == "healthy"]
+    """Syncs current healthy API nodes to upstreams.conf."""
+    healthy_servers = [n.name for n in nodes.values() if n.role == "api" and n.state == "healthy"]
     if not healthy_servers:
-        healthy_servers = [n.name for n in nodes.values() if n.state != "failed"]
+        healthy_servers = [n.name for n in nodes.values() if n.role == "api" and n.state != "failed"]
     if healthy_servers:
         try:
             write_upstreams_conf(UPSTREAMS_PATH, healthy_servers)
             reload_nginx()
         except Exception as e:
             logger.error("Error writing upstreams config: %s", e)
-
-
-def check_node_health(name: str) -> tuple[bool, bool, float]:
-    """
-    Checks health of a single node via GET http://<name>:8000/health (timeout 0.8s).
-    Returns (success, ready, latency_ms).
-    """
-    url = f"http://{name}:8000/health"
-    t0 = time.time()
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Sentinel-Controller"})
-        with urllib.request.urlopen(req, timeout=0.8) as resp:
-            latency = (time.time() - t0) * 1000.0
-            if resp.status == 200:
-                data = json.loads(resp.read().decode())
-                ready = bool(data.get("ready", True))
-                return True, ready, latency
-            return False, False, latency
-    except Exception:
-        latency = (time.time() - t0) * 1000.0
-        return False, False, latency
 
 
 def discover_managed_nodes():
@@ -276,21 +287,33 @@ def discover_managed_nodes():
             name = c.name
             current_names.add(name)
             zone = c.labels.get("sentinel.zone", "zone-a")
+            role = c.labels.get("sentinel.role", "api")
             if name not in nodes:
                 node = NodeState(
                     name=name,
                     zone=zone,
                     state="starting" if c.status == "running" else "failed",
+                    role=role,
                 )
                 nodes[name] = node
                 notify_node_changed(node)
+            elif nodes[name].role != role:
+                nodes[name].role = role
 
-        # Prune dead nodes no longer in Docker
-        dead_keys = [k for k in list(nodes.keys()) if k not in current_names and not k.startswith("missing-")]
+        # Prune dead nodes no longer in Docker (keep nodes currently replacing)
+        dead_keys = [
+            k
+            for k in list(nodes.keys())
+            if k not in current_names
+            and not k.startswith("missing-")
+            and nodes[k].state != "replacing"
+        ]
         for k in dead_keys:
             del nodes[k]
         if dead_keys:
-            remaining_healthy = [n.name for n in nodes.values() if n.state == "healthy"]
+            remaining_healthy = [
+                n.name for n in nodes.values() if n.role == "api" and n.state == "healthy"
+            ]
             if remaining_healthy:
                 try:
                     write_upstreams_conf(UPSTREAMS_PATH, remaining_healthy)
@@ -319,7 +342,7 @@ async def replace_node(failed_node_name: str):
         # Choose zone based on active placement strategy (spread / binpack)
         active_nodes = {
             k: v for k, v in nodes.items()
-            if k != failed_node_name and v.state not in ("failed", "draining", "stopped", "removed")
+            if v.role == "api" and k != failed_node_name and v.state not in ("failed", "draining", "stopped", "removed")
         }
         zone = choose_zone(get_placement_strategy(), active_nodes, max_nodes_per_zone=get_max_nodes_per_zone())
         t_fail = failed_node.kill_time or failed_node.first_failure_time or time.time()
@@ -329,7 +352,7 @@ async def replace_node(failed_node_name: str):
         logger.info("Initiating recovery for %s (zone=%s, detect_s=%.2f)", failed_node_name, zone, detect_s)
 
         # (a) rewrite gateway/generated/upstreams.conf without it, then reload Nginx
-        remaining_healthy = [n.name for n in nodes.values() if n.name != failed_node_name and n.state == "healthy"]
+        remaining_healthy = [n.name for n in nodes.values() if n.role == "api" and n.name != failed_node_name and n.state == "healthy"]
         if remaining_healthy:
             try:
                 write_upstreams_conf(UPSTREAMS_PATH, remaining_healthy)
@@ -406,7 +429,7 @@ async def replace_node(failed_node_name: str):
         logger.info("Replacement node %s is healthy!", new_name)
 
         # (e) add it to upstreams.conf and reload Nginx again
-        all_healthy = [n.name for n in nodes.values() if n.state == "healthy"]
+        all_healthy = [n.name for n in nodes.values() if n.role == "api" and n.state == "healthy"]
         try:
             write_upstreams_conf(UPSTREAMS_PATH, all_healthy)
             reload_nginx()
@@ -432,7 +455,7 @@ async def replace_node(failed_node_name: str):
 
 
 def is_recovery_in_progress() -> bool:
-    if replacement_lock.locked():
+    if replacement_lock.locked() or storage_recovery.is_recovering():
         return True
     return any(n.state in ("failed", "replacing") for n in nodes.values())
 
@@ -440,11 +463,11 @@ def is_recovery_in_progress() -> bool:
 async def handle_scale_up(target_count: int):
     """Adds nodes until healthy + starting count reaches target_count."""
     while True:
-        candidate_count = len([n for n in nodes.values() if n.state in ("healthy", "starting")])
+        candidate_count = len([n for n in nodes.values() if n.role == "api" and n.state in ("healthy", "starting")])
         if candidate_count >= target_count:
             break
 
-        active_nodes = {k: v for k, v in nodes.items() if v.state in ("healthy", "starting")}
+        active_nodes = {k: v for k, v in nodes.items() if v.role == "api" and v.state in ("healthy", "starting")}
         chosen_zone = choose_zone(get_placement_strategy(), active_nodes, max_nodes_per_zone=get_max_nodes_per_zone())
 
         new_name = get_next_free_node_name()
@@ -496,7 +519,7 @@ async def handle_scale_up(target_count: int):
             await asyncio.sleep(0.3)
 
         if healthy:
-            all_healthy = [n.name for n in nodes.values() if n.state == "healthy"]
+            all_healthy = [n.name for n in nodes.values() if n.role == "api" and n.state == "healthy"]
             try:
                 write_upstreams_conf(UPSTREAMS_PATH, all_healthy)
                 reload_nginx()
@@ -510,7 +533,7 @@ async def handle_scale_up(target_count: int):
 async def handle_scale_down(target_count: int):
     """Gently scales down nodes until healthy count reaches target_count."""
     while True:
-        candidate_nodes = [n for n in nodes.values() if n.state == "healthy"]
+        candidate_nodes = [n for n in nodes.values() if n.role == "api" and n.state == "healthy"]
         if len(candidate_nodes) <= target_count:
             break
 
@@ -529,7 +552,7 @@ async def handle_scale_down(target_count: int):
         notify_node_changed(node_to_remove)
 
         # 2. Remove it from gateway upstreams and reload Nginx
-        remaining_healthy = [n.name for n in nodes.values() if n.state == "healthy"]
+        remaining_healthy = [n.name for n in nodes.values() if n.role == "api" and n.state == "healthy"]
         try:
             write_upstreams_conf(UPSTREAMS_PATH, remaining_healthy)
             reload_nginx()
@@ -577,13 +600,22 @@ autoscaler = Autoscaler(
 
 
 async def health_monitor_loop():
-    """Health monitor: every second call GET http://<node>:8000/health with timeout 0.8s."""
+    """Health monitor: every second check GET /health (port 8000 for API, 7000 for storage)."""
     while True:
         try:
             discover_managed_nodes()
-            current_nodes = list(nodes.values())
-            for node in current_nodes:
-                success, ready, lat = await asyncio.to_thread(check_node_health, node.name)
+            current_nodes = [n for n in list(nodes.values()) if n.state != "replacing"]
+            results = await asyncio.gather(
+                *(asyncio.to_thread(check_node_health, n.name, n.role) for n in current_nodes),
+                return_exceptions=True,
+            )
+
+            newly_failed: list[NodeState] = []
+            for node, res in zip(current_nodes, results):
+                if isinstance(res, Exception):
+                    success, ready, lat = False, False, 0.0
+                else:
+                    success, ready, lat = res
                 node.last_latency_ms = round(lat, 2)
 
                 prev_state = node.state
@@ -591,7 +623,7 @@ async def health_monitor_loop():
                     node.state,
                     node.consecutive_failures,
                     success=success,
-                    ready=ready
+                    ready=ready,
                 )
                 node.state = new_state
                 node.consecutive_failures = new_fails
@@ -620,7 +652,7 @@ async def health_monitor_loop():
                             message=f"Node {node.name} failed after {new_fails} missed checks",
                             severity="critical",
                         )
-                        asyncio.create_task(replace_node(node.name))
+                        newly_failed.append(node)
                     elif prev_state == "suspect" and new_state == "healthy":
                         add_event(
                             event_type="node_healthy",
@@ -628,6 +660,12 @@ async def health_monitor_loop():
                             message=f"Node {node.name} returned to healthy",
                             severity="info",
                         )
+
+            for node in newly_failed:
+                if node.role == "storage":
+                    asyncio.create_task(replace_storage_node(node.name))
+                else:
+                    asyncio.create_task(replace_node(node.name))
         except Exception as e:
             logger.error("Error in health monitor loop: %s", e)
 
@@ -639,16 +677,29 @@ async def cluster_size_check_loop():
     while True:
         await asyncio.sleep(2.0)
         try:
+            failed_storage = [
+                n.name for n in list(nodes.values())
+                if n.role == "storage" and n.state == "failed"
+            ]
+            if failed_storage and not storage_recovery.is_recovering():
+                asyncio.create_task(replace_storage_node(failed_storage[0]))
+
             if replacement_lock.locked() or autoscaler.is_scaling:
                 continue
 
-            failed_candidates = [n.name for n in list(nodes.values()) if n.state == "failed"]
+            failed_candidates = [
+                n.name for n in list(nodes.values())
+                if n.role == "api" and n.state == "failed"
+            ]
             if failed_candidates:
                 asyncio.create_task(replace_node(failed_candidates[0]))
                 continue
 
             # Nodes that are active or in the failure detection pipeline (exclude draining)
-            candidate_nodes = [n for n in list(nodes.values()) if n.state in ("healthy", "starting", "suspect")]
+            candidate_nodes = [
+                n for n in list(nodes.values())
+                if n.role == "api" and n.state in ("healthy", "starting", "suspect")
+            ]
             desired = autoscaler.desired_replicas
             if len(candidate_nodes) < desired:
                 missing_zone = choose_zone(get_placement_strategy(), candidate_nodes, max_nodes_per_zone=get_max_nodes_per_zone())
@@ -857,7 +908,7 @@ class AutoscaleConfigBody(BaseModel):
 @app.get("/api/config/autoscale")
 @app.get("/config/autoscale")
 def get_autoscale_config():
-    healthy_count = len([n for n in nodes.values() if n.state == "healthy"])
+    healthy_count = len([n for n in nodes.values() if n.role == "api" and n.state == "healthy"])
     return {
         **autoscaler.config.to_dict(),
         "desired_replicas": autoscaler.desired_replicas,
@@ -880,7 +931,7 @@ def update_autoscale_config(body: AutoscaleConfigBody):
             set_max_nodes_per_zone(data["max_nodes_per_zone"])
 
         autoscaler.update_config(data)
-        healthy_count = len([n for n in nodes.values() if n.state == "healthy"])
+        healthy_count = len([n for n in nodes.values() if n.role == "api" and n.state == "healthy"])
         return {
             "status": "updated",
             **autoscaler.config.to_dict(),

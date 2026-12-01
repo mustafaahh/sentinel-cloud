@@ -61,7 +61,7 @@ API service (port 8000):
 Controller (port 9000): 
 - GET /api/nodes, GET /api/nodes/{name}, POST /api/nodes/{name}/kill 
 - GET /api/events?limit=100, WebSocket /ws (pushes every event and node change) 
-- POST /api/chaos/{action} -> apply chaos action: kill_api, delay, drop, cpu_stress, spike, recover_all, partition_storage, heal_partition (stubbed 501: kill_storage, kill_chunk)
+- POST /api/chaos/{action} -> apply chaos action: kill_api, kill_storage, delay, drop, cpu_stress, spike, recover_all, partition_storage, heal_partition (stubbed 501: kill_chunk)
 - GET /api/chaos/active -> list active chaos faults with seconds remaining
 - GET /api/metrics/summary -> latest aggregated metrics summary (rps, error_rate, p50, p95, p99, cpu_percent, healthy_nodes)
 - GET /api/metrics/history?seconds=120 -> list of metrics summary points for the given past seconds (max 600)

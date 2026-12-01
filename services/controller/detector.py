@@ -9,6 +9,34 @@ States:
 - 'failed': Terminal failed state triggering replacement.
 """
 
+import json
+import os
+import time
+import urllib.request
+
+
+def check_node_health(name: str, role: str = "api") -> tuple[bool, bool, float]:
+    """Check health of a single node via GET /health (port 8000 for API, 7000 for storage)."""
+    port = (
+        int(os.getenv("STORAGE_PORT", "7000"))
+        if role == "storage"
+        else int(os.getenv("API_PORT", "8000"))
+    )
+    url = f"http://{name}:{port}/health"
+    t0 = time.time()
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Sentinel-Controller"})
+        with urllib.request.urlopen(req, timeout=0.8) as resp:
+            latency = (time.time() - t0) * 1000.0
+            if resp.status == 200:
+                data = json.loads(resp.read().decode())
+                ready = bool(data.get("ready", True))
+                return True, ready, latency
+            return False, False, latency
+    except Exception:
+        latency = (time.time() - t0) * 1000.0
+        return False, False, latency
+
 
 def failure_detector(current_state: str, consecutive_failures: int, ready: bool = False) -> str:
     """

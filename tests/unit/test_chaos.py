@@ -206,11 +206,57 @@ def test_501_unsupported_actions(tmp_path):
     async def _run():
         engine, _, _, _, _ = make_test_setup(tmp_path)
 
-        for act in ["kill_storage", "kill_chunk"]:
+        for act in ["kill_chunk"]:
             with pytest.raises(HTTPException) as exc:
                 await engine.apply(act)
             assert exc.value.status_code == 501
             assert "not built yet" in exc.value.detail
+
+    asyncio.run(_run())
+
+
+def test_kill_storage(tmp_path):
+    async def _run():
+        log_file = tmp_path / "events.log"
+        bus = EventBus(log_path=str(log_file))
+        nodes = {
+            "api-1": DummyNode(name="api-1", role="api", zone="zone-a", state="healthy"),
+            "storage-1": DummyNode(name="storage-1", role="storage", zone="zone-a", state="healthy"),
+            "storage-2": DummyNode(name="storage-2", role="storage", zone="zone-b", state="healthy"),
+            "storage-3": DummyNode(name="storage-3", role="storage", zone="zone-c", state="healthy"),
+        }
+        docker_fake = FakeDockerClient(["api-1", "storage-1", "storage-2", "storage-3"])
+        engine = ChaosEngine(
+            node_getter=lambda: nodes,
+            event_bus=bus,
+            docker_client=docker_fake,
+        )
+
+        # Specific storage node kill
+        res1 = await engine.apply("kill_storage", {"node": "storage-2"})
+        assert res1["status"] == "applied"
+        assert res1["action"] == "kill_storage"
+        assert res1["node"] == "storage-2"
+        assert docker_fake.containers.get("storage-2").stopped is True
+        nodes["storage-2"].state = "failed"
+
+        # Random healthy storage node kill (must pick from storage-1 or storage-3, never api-1)
+        res2 = await engine.apply("kill_storage", {})
+        assert res2["status"] == "applied"
+        assert res2["node"] in ("storage-1", "storage-3")
+        assert docker_fake.containers.get(res2["node"]).stopped is True
+
+        # Unknown storage node -> 422
+        with pytest.raises(HTTPException) as exc:
+            await engine.apply("kill_storage", {"node": "api-1"})
+        assert exc.value.status_code == 422
+
+        # No healthy storage nodes -> 422
+        nodes["storage-1"].state = "failed"
+        nodes["storage-3"].state = "failed"
+        with pytest.raises(HTTPException) as exc2:
+            await engine.apply("kill_storage", {})
+        assert exc2.value.status_code == 422
 
     asyncio.run(_run())
 
