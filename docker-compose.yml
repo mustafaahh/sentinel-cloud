@@ -148,10 +148,28 @@ services:
     volumes:
       - storage-3-data:/data
 
+  fs-master:
+    build:
+      context: .
+      dockerfile: services/fs_master/Dockerfile
+    image: sentinel-cloud-fs-master:latest
+    container_name: fs-master
+    mem_limit: 128m
+    ports:
+      - "7100:7100"
+    environment:
+      - DATA_DIR=/data
+      - CONFIG_PATH=/app/config.yaml
+    volumes:
+      - fs-master-data:/data
+    networks:
+      - sentinel_data
+
 volumes:
   storage-1-data:
   storage-2-data:
   storage-3-data:
+  fs-master-data:
 
 networks:
   sentinel-net:

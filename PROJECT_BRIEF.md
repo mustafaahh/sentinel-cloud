@@ -93,7 +93,16 @@ Storage node (port 7000):
   - On connect: {type: 'snapshot', payload: {nodes: [...], events: [...] (last 50)}}
   - Live stream: {type: 'event', payload: Event} on every event
   - Live stream: {type: 'node', payload: NodeInfo} on every node state change
-  - Heartbeat: {type: 'ping'} every 15 seconds 
+  - Heartbeat: {type: 'ping'} every 15 seconds
+FS Master (port 7100):
+- GET /health -> status, service, files_count, alive_servers, dead_servers, replayed_ops
+- POST /files body: {name, size_bytes} -> file metadata and planned chunks (chunk_id, index, size_bytes, sha256, locations across 3 zones least-used-first)
+- POST /files/{name}/commit body: {checksums} -> marks file complete and stores chunk sha256 checksums
+- GET /files -> {files, count}
+- GET /files/{name} -> file metadata with chunks and locations
+- DELETE /files/{name} -> {status, name}
+- POST /heartbeat body: {server, zone, used_bytes, chunk_ids} -> updates chunk server last_seen and inventory (dead after 6s without heartbeat)
+- GET /cluster -> servers (state, used_bytes, chunk_count, last_seen), alive_count, dead_count, chunk_replica_counts, chunks, under_replicated_chunks
 
 ## 8. config.yaml (single source of settings) 
 cluster (api_replicas 3, min 2, max 8), health (interval_s 1, suspect_after 2, fail_after 3, timeout_s 0.8), autoscale (scale_up_cpu 75, scale_down_cpu 35, up_window_s 5, down_window_s 30, cooldown_s 20, mode reactive), storage (n 3, w 2, r 2, mode strong), sla (availability 99.9, p95_ms 250, p99_ms 500), tenants (gold, silver, bronze). Services read it through sentinel_common.config. No settings hardcoded in code. 

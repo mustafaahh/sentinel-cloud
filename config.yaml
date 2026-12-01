@@ -28,6 +28,10 @@ storage:
   r: 2
   mode: strong
 
+fs:
+  chunk_size_kb: 256
+  replication: 3
+
 sla:
   availability: 99.9
   p95_ms: 250
