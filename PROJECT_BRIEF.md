@@ -75,6 +75,12 @@ Controller (port 9000):
 - GET /api/config/storage -> read storage quorum configuration (n, w, r, mode)
 - POST /api/config/storage -> update storage quorum configuration at runtime
 - GET /api/partition -> get active storage network partition state and groups
+- POST /api/checker/record -> record a /kv operation (op, key, value, version, ok, ts_start, ts_end, node)
+- GET /api/checker/report -> analyze recorded operations and storage nodes for stale reads, lost writes, conflicts, and failed ops
+- POST /api/checker/reset -> clear recorded consistency checker operations and conflicts
+- GET /api/storage/overview -> per-node state, key count, and stats across storage nodes
+- GET /api/storage/key/{key} -> value and version for a key on each storage node side by side
+- POST /api/storage/test-write -> execute a test write (key, value) through an active API node
 Storage node (port 7000):
 - GET /health -> status, node
 - GET /store -> list keys with versions; supports ?after_key= and ?limit=

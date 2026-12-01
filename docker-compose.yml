@@ -66,7 +66,9 @@ services:
 
   controller:
     build:
-      context: ./services/controller
+      context: .
+      dockerfile: services/controller/Dockerfile
+    image: sentinel-cloud-controller:latest
     container_name: controller
     mem_limit: 192m
     ports:

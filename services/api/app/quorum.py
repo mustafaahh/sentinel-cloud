@@ -153,21 +153,26 @@ async def flush_hinted_handoff(client: StorageClient | None = None) -> int:
     """Deliver buffered hinted handoff writes to previously unreachable storage nodes."""
     if not _hinted_handoff:
         return 0
+    own_client = client is None
     sc = client or StorageClient()
-    http_client = await sc._get_client()
     flushed = 0
-    for key, item in list(_hinted_handoff.items()):
-        missed = item.get("missed", [])
-        for host in missed:
-            try:
-                res = await sc._write_one(
-                    host, key, item["value"], item["version"], item["ts"], http_client
-                )
-                if res is not None:
-                    flushed += 1
-            except Exception as exc:
-                logger.debug("Hinted handoff delivery failed for %s to %s: %s", key, host, exc)
-        _hinted_handoff.pop(key, None)
+    try:
+        http_client = await sc._get_client()
+        for key, item in list(_hinted_handoff.items()):
+            missed = item.get("missed", [])
+            for host in missed:
+                try:
+                    res = await sc._write_one(
+                        host, key, item["value"], item["version"], item["ts"], http_client
+                    )
+                    if res is not None:
+                        flushed += 1
+                except Exception as exc:
+                    logger.debug("Hinted handoff delivery failed for %s to %s: %s", key, host, exc)
+            _hinted_handoff.pop(key, None)
+    finally:
+        if own_client:
+            await sc.close()
     return flushed
 
 
@@ -479,6 +484,7 @@ class StorageClient:
             for host in target_hosts
         ]
         acks: list[str] = []
+        effective_version = dict(merged_version)
         if write_tasks:
             done, _ = await asyncio.wait(write_tasks, timeout=1.0)
             for t in write_tasks:
@@ -488,6 +494,9 @@ class StorageClient:
                 res = fut.result()
                 if res is not None and res.get("applied", False):
                     acks.append(res["_node"])
+                    rec_ver = (res.get("record") or {}).get("version")
+                    if isinstance(rec_ver, dict):
+                        effective_version = merge(effective_version, rec_ver)
 
         w_needed = self.W
         quorum_met = len(acks) >= w_needed
@@ -499,14 +508,14 @@ class StorageClient:
                 _hinted_handoff[key] = {
                     "key": key,
                     "value": value,
-                    "version": merged_version,
+                    "version": effective_version,
                     "ts": ts,
                     "missed": missed,
                 }
                 return {
                     "key": key,
                     "value": value,
-                    "version": merged_version,
+                    "version": effective_version,
                     "ts": ts,
                     "acks": len(acks),
                     "nodes_answered": acks,
@@ -524,7 +533,7 @@ class StorageClient:
         return {
             "key": key,
             "value": value,
-            "version": merged_version,
+            "version": effective_version,
             "ts": ts,
             "acks": len(acks),
             "nodes_answered": acks,

@@ -115,6 +115,16 @@ class KvPutBody(BaseModel):
 
 # Quorum storage client (singleton)
 storage_client = StorageClient(node_name=NODE_NAME, zone=ZONE)
+_checker_client = None
+_bg_checker_tasks: set[asyncio.Task] = set()
+
+
+async def _get_checker_client():
+    global _checker_client
+    import httpx as _httpx
+    if _checker_client is None or _checker_client.is_closed:
+        _checker_client = _httpx.AsyncClient(timeout=1.0)
+    return _checker_client
 
 
 @asynccontextmanager
@@ -125,6 +135,11 @@ async def lifespan(app: FastAPI):
     yield
     poller_task.cancel()
     partition_task.cancel()
+    for t in list(_bg_checker_tasks):
+        t.cancel()
+    _bg_checker_tasks.clear()
+    if _checker_client is not None and not _checker_client.is_closed:
+        await _checker_client.aclose()
     await storage_client.close()
 
 
@@ -238,8 +253,48 @@ def set_chaos(config: ChaosConfig):
 # KV endpoints – quorum reads and writes (P15)
 # ---------------------------------------------------------------------------
 
+def _report_checker_op(
+    op: str,
+    key: str,
+    value: Optional[str],
+    version: Optional[dict[str, int]],
+    ok: bool,
+    ts_start: float,
+    ts_end: float,
+    node: str,
+) -> None:
+    """Fire-and-forget report to controller checker endpoint."""
+    async def _send() -> None:
+        controller_url = os.environ.get("CONTROLLER_URL", "http://controller:9000")
+        try:
+            client = await _get_checker_client()
+            await client.post(
+                f"{controller_url}/api/checker/record",
+                json={
+                    "op": op,
+                    "key": key,
+                    "value": value,
+                    "version": version,
+                    "ok": ok,
+                    "ts_start": ts_start,
+                    "ts_end": ts_end,
+                    "node": node,
+                },
+            )
+        except Exception:
+            pass
+
+    try:
+        task = asyncio.create_task(_send())
+        _bg_checker_tasks.add(task)
+        task.add_done_callback(_bg_checker_tasks.discard)
+    except Exception:
+        pass
+
+
 @app.put("/kv/{key}")
 async def kv_put(key: str, request: Request):
+    ts_start = time.time()
     val = ""
     try:
         body = await request.json()
@@ -253,8 +308,30 @@ async def kv_put(key: str, request: Request):
 
     try:
         result = await storage_client.put(key, val)
+        ts_end = time.time()
+        _report_checker_op(
+            op="put",
+            key=key,
+            value=val,
+            version=result.get("version"),
+            ok=True,
+            ts_start=ts_start,
+            ts_end=ts_end,
+            node=NODE_NAME,
+        )
         return result
     except QuorumNotMet as exc:
+        ts_end = time.time()
+        _report_checker_op(
+            op="put",
+            key=key,
+            value=val,
+            version=None,
+            ok=False,
+            ts_start=ts_start,
+            ts_end=ts_end,
+            node=NODE_NAME,
+        )
         return Response(
             status_code=503,
             content=json.dumps({
@@ -268,14 +345,50 @@ async def kv_put(key: str, request: Request):
             }),
             media_type="application/json",
         )
+    except Exception as exc:
+        ts_end = time.time()
+        _report_checker_op(
+            op="put",
+            key=key,
+            value=val,
+            version=None,
+            ok=False,
+            ts_start=ts_start,
+            ts_end=ts_end,
+            node=NODE_NAME,
+        )
+        raise
 
 
 @app.get("/kv/{key}")
 async def kv_get(key: str):
+    ts_start = time.time()
     try:
         result = await storage_client.get(key)
+        ts_end = time.time()
+        _report_checker_op(
+            op="get",
+            key=key,
+            value=result.get("value"),
+            version=result.get("version"),
+            ok=True,
+            ts_start=ts_start,
+            ts_end=ts_end,
+            node=NODE_NAME,
+        )
         return result
     except QuorumNotMet as exc:
+        ts_end = time.time()
+        _report_checker_op(
+            op="get",
+            key=key,
+            value=None,
+            version=None,
+            ok=False,
+            ts_start=ts_start,
+            ts_end=ts_end,
+            node=NODE_NAME,
+        )
         return Response(
             status_code=503,
             content=json.dumps({
@@ -289,3 +402,16 @@ async def kv_get(key: str):
             }),
             media_type="application/json",
         )
+    except Exception as exc:
+        ts_end = time.time()
+        _report_checker_op(
+            op="get",
+            key=key,
+            value=None,
+            version=None,
+            ok=False,
+            ts_start=ts_start,
+            ts_end=ts_end,
+            node=NODE_NAME,
+        )
+        raise

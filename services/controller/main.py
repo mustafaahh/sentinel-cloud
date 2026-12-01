@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 import docker
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from autoscaler import Autoscaler, AutoscalerConfig
@@ -23,6 +24,23 @@ from detector import evaluate_step, failure_detector
 from event_bus import event_bus, make_event
 from metrics_collector import MetricsCollector
 from upstreams import write_upstreams_conf
+
+try:
+    from checker import checker
+    from storage_lab import (
+        execute_test_write,
+        fetch_all_storage_records,
+        fetch_storage_key,
+        fetch_storage_overview,
+    )
+except ImportError:
+    from app.checker import checker  # type: ignore[no-redef]
+    from app.storage_lab import (  # type: ignore[no-redef]
+        execute_test_write,
+        fetch_all_storage_records,
+        fetch_storage_key,
+        fetch_storage_overview,
+    )
 
 try:
     from app.scheduler.placement import (
@@ -101,7 +119,9 @@ chaos_engine = ChaosEngine(
     storage_poster=lambda node, payload: asyncio.create_task(
         _send_storage_partition(node, payload)
     ),
-    partition_notifier=_apply_partition_to_nodes,
+    partition_notifier=lambda groups, duration_s: _apply_partition_to_nodes(
+        groups, duration_s
+    ),
 )
 
 metrics_collector = MetricsCollector(
@@ -149,6 +169,18 @@ def add_event(
     )
     event_bus.publish(event)
     logger.info("EVENT [%s] (%s) %s: %s", event_type, severity, node, message)
+    if event_type == "conflict":
+        try:
+            checker.record_conflict_sync(
+                {
+                    "key": str(kwargs.get("key", "")),
+                    "node": node or "storage",
+                    "values": kwargs.get("values"),
+                    "ts": time.time(),
+                }
+            )
+        except Exception:
+            pass
     return event
 
 
@@ -1060,6 +1092,78 @@ def post_scheduler_simulate(req: SimulateRequest):
     func = algo_map[algo_name]
     result = func(jobs, machines)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Consistency Checker & Storage Lab (P18)
+# ---------------------------------------------------------------------------
+class CheckerRecordBody(BaseModel):
+    op: str
+    key: str
+    value: Optional[str] = None
+    version: Optional[Dict[str, int]] = None
+    ok: bool = True
+    ts_start: float
+    ts_end: float
+    node: str = "api-1"
+
+
+@app.post("/api/checker/record")
+@app.post("/checker/record")
+async def post_checker_record(body: CheckerRecordBody):
+    await checker.record(
+        op=body.op,
+        key=body.key,
+        value=body.value,
+        version=body.version,
+        ok=body.ok,
+        ts_start=body.ts_start,
+        ts_end=body.ts_end,
+        node=body.node,
+    )
+    return {"status": "recorded"}
+
+
+@app.get("/api/checker/report")
+@app.get("/checker/report")
+async def get_checker_report():
+    storage_records = await fetch_all_storage_records()
+    return checker.analyze(storage_records)
+
+
+@app.post("/api/checker/reset")
+@app.post("/checker/reset")
+async def post_checker_reset():
+    return await checker.reset()
+
+
+@app.get("/api/storage/overview")
+@app.get("/storage/overview")
+async def get_storage_overview():
+    return await fetch_storage_overview()
+
+
+@app.get("/api/storage/key/{key}")
+@app.get("/storage/key/{key}")
+async def get_storage_key_details(key: str):
+    return await fetch_storage_key(key)
+
+
+class StorageTestWriteBody(BaseModel):
+    key: str
+    value: str
+
+
+@app.post("/api/storage/test-write")
+@app.post("/storage/test-write")
+async def post_storage_test_write(body: StorageTestWriteBody):
+    api_names = [
+        n.name for n in nodes.values() if n.name.startswith("api-") and n.state == "healthy"
+    ] or ["api-1", "api-2", "api-3"]
+    result = await execute_test_write(body.key, body.value, api_names)
+    status_code = int(result.get("status_code", 503))
+    content = result.get("data") if "data" in result else {"error": result.get("error", "write_failed")}
+    return JSONResponse(status_code=status_code, content=content)
 
 
 @app.websocket("/ws")
