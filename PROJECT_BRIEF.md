@@ -103,6 +103,11 @@ FS Master (port 7100):
 - DELETE /files/{name} -> {status, name}
 - POST /heartbeat body: {server, zone, used_bytes, chunk_ids} -> updates chunk server last_seen and inventory (dead after 6s without heartbeat)
 - GET /cluster -> servers (state, used_bytes, chunk_count, last_seen), alive_count, dead_count, chunk_replica_counts, chunks, under_replicated_chunks
+FS Chunk Server (port 7200):
+- GET /health -> status, service, node, zone, chunk_count, used_bytes
+- PUT /chunk/{id} raw bytes (headers: X-Sha256, optional X-Forward-To) -> verifies SHA-256, stores under /data/chunks, and forwards down pipeline before acknowledging
+- GET /chunk/{id} -> raw chunk bytes with headers X-Sha256 and X-Node
+- DELETE /chunk/{id} -> {status, chunk_id, node}
 
 ## 8. config.yaml (single source of settings) 
 cluster (api_replicas 3, min 2, max 8), health (interval_s 1, suspect_after 2, fail_after 3, timeout_s 0.8), autoscale (scale_up_cpu 75, scale_down_cpu 35, up_window_s 5, down_window_s 30, cooldown_s 20, mode reactive), storage (n 3, w 2, r 2, mode strong), sla (availability 99.9, p95_ms 250, p99_ms 500), tenants (gold, silver, bronze). Services read it through sentinel_common.config. No settings hardcoded in code. 

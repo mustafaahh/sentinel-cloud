@@ -16,12 +16,15 @@ import urllib.request
 
 
 def check_node_health(name: str, role: str = "api") -> tuple[bool, bool, float]:
-    """Check health of a single node via GET /health (port 8000 for API, 7000 for storage)."""
-    port = (
-        int(os.getenv("STORAGE_PORT", "7000"))
-        if role == "storage"
-        else int(os.getenv("API_PORT", "8000"))
-    )
+    """Check health of a single node via GET /health (8000 api, 7000 storage, 7200 chunk)."""
+    if role == "storage":
+        port = int(os.getenv("STORAGE_PORT", "7000"))
+    elif role == "chunk":
+        port = int(os.getenv("CHUNK_PORT", "7200"))
+    elif role == "worker":
+        port = int(os.getenv("WORKER_PORT", "7310"))
+    else:
+        port = int(os.getenv("API_PORT", "8000"))
     url = f"http://{name}:{port}/health"
     t0 = time.time()
     try:

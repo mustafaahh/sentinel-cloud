@@ -457,7 +457,10 @@ async def replace_node(failed_node_name: str):
 def is_recovery_in_progress() -> bool:
     if replacement_lock.locked() or storage_recovery.is_recovering():
         return True
-    return any(n.state in ("failed", "replacing") for n in nodes.values())
+    return any(
+        n.role in ("api", "storage") and n.state in ("failed", "replacing")
+        for n in nodes.values()
+    )
 
 
 async def handle_scale_up(target_count: int):
@@ -664,7 +667,7 @@ async def health_monitor_loop():
             for node in newly_failed:
                 if node.role == "storage":
                     asyncio.create_task(replace_storage_node(node.name))
-                else:
+                elif node.role == "api":
                     asyncio.create_task(replace_node(node.name))
         except Exception as e:
             logger.error("Error in health monitor loop: %s", e)

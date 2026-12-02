@@ -165,11 +165,127 @@ services:
     networks:
       - sentinel_data
 
+  chunk-1: &chunk-service
+    build:
+      context: .
+      dockerfile: services/fs_chunk/Dockerfile
+    image: sentinel-cloud-fs-chunk:latest
+    container_name: chunk-1
+    mem_limit: 128m
+    ports:
+      - "7201:7200"
+    depends_on:
+      - fs-master
+    environment:
+      - NODE_NAME=chunk-1
+      - ZONE=zone-a
+      - DATA_DIR=/data
+      - FS_MASTER_URL=http://fs-master:7100
+    labels:
+      sentinel.managed: "true"
+      sentinel.role: "chunk"
+      sentinel.zone: "zone-a"
+    volumes:
+      - chunk-1-data:/data
+    networks:
+      - sentinel_data
+
+  chunk-2:
+    <<: *chunk-service
+    container_name: chunk-2
+    ports:
+      - "7202:7200"
+    environment:
+      - NODE_NAME=chunk-2
+      - ZONE=zone-b
+      - DATA_DIR=/data
+      - FS_MASTER_URL=http://fs-master:7100
+    labels:
+      sentinel.managed: "true"
+      sentinel.role: "chunk"
+      sentinel.zone: "zone-b"
+    volumes:
+      - chunk-2-data:/data
+
+  chunk-3:
+    <<: *chunk-service
+    container_name: chunk-3
+    ports:
+      - "7203:7200"
+    environment:
+      - NODE_NAME=chunk-3
+      - ZONE=zone-c
+      - DATA_DIR=/data
+      - FS_MASTER_URL=http://fs-master:7100
+    labels:
+      sentinel.managed: "true"
+      sentinel.role: "chunk"
+      sentinel.zone: "zone-c"
+    volumes:
+      - chunk-3-data:/data
+
+  chunk-4:
+    <<: *chunk-service
+    container_name: chunk-4
+    ports:
+      - "7204:7200"
+    environment:
+      - NODE_NAME=chunk-4
+      - ZONE=zone-a
+      - DATA_DIR=/data
+      - FS_MASTER_URL=http://fs-master:7100
+    labels:
+      sentinel.managed: "true"
+      sentinel.role: "chunk"
+      sentinel.zone: "zone-a"
+    volumes:
+      - chunk-4-data:/data
+
+  chunk-5:
+    <<: *chunk-service
+    container_name: chunk-5
+    ports:
+      - "7205:7200"
+    environment:
+      - NODE_NAME=chunk-5
+      - ZONE=zone-b
+      - DATA_DIR=/data
+      - FS_MASTER_URL=http://fs-master:7100
+    labels:
+      sentinel.managed: "true"
+      sentinel.role: "chunk"
+      sentinel.zone: "zone-b"
+    volumes:
+      - chunk-5-data:/data
+
+  chunk-6:
+    <<: *chunk-service
+    container_name: chunk-6
+    ports:
+      - "7206:7200"
+    environment:
+      - NODE_NAME=chunk-6
+      - ZONE=zone-c
+      - DATA_DIR=/data
+      - FS_MASTER_URL=http://fs-master:7100
+    labels:
+      sentinel.managed: "true"
+      sentinel.role: "chunk"
+      sentinel.zone: "zone-c"
+    volumes:
+      - chunk-6-data:/data
+
 volumes:
   storage-1-data:
   storage-2-data:
   storage-3-data:
   fs-master-data:
+  chunk-1-data:
+  chunk-2-data:
+  chunk-3-data:
+  chunk-4-data:
+  chunk-5-data:
+  chunk-6-data:
 
 networks:
   sentinel-net:
