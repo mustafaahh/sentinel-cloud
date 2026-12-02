@@ -1,0 +1,1 @@
+"""Sentinel Batch Worker package."""

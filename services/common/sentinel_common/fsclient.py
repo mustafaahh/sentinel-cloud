@@ -157,6 +157,47 @@ class FSClient:
                 )
             return commit_resp.json()
 
+    def download_chunk(
+        self,
+        chunk_id: str,
+        locations: list[str],
+        expected_sha256: str | None = None,
+        expected_size: int | None = None,
+        preferred_zone_servers: set[str] | None = None,
+    ) -> bytes:
+        """Read and verify a single chunk from any live replica, trying preferred servers first."""
+        ordered_locs = list(locations)
+        if preferred_zone_servers:
+            ordered_locs.sort(key=lambda s: (0 if s in preferred_zone_servers else 1))
+
+        expected_sha = (expected_sha256 or "").lower()
+        errors: list[str] = []
+        with self._make_client() as client:
+            for srv in ordered_locs:
+                url = f"{self._chunk_base_url(srv)}/chunk/{quote(chunk_id, safe='')}"
+                try:
+                    resp = client.get(url)
+                    if resp.status_code != 200:
+                        errors.append(f"{srv}:HTTP_{resp.status_code}")
+                        continue
+                    chunk_bytes = resp.content
+                    if expected_size is not None and len(chunk_bytes) != expected_size:
+                        errors.append(f"{srv}:size_mismatch")
+                        continue
+                    if expected_sha:
+                        actual_sha = hashlib.sha256(chunk_bytes).hexdigest()
+                        if actual_sha != expected_sha:
+                            errors.append(f"{srv}:checksum_mismatch")
+                            continue
+                    return chunk_bytes
+                except Exception as exc:
+                    errors.append(f"{srv}:{exc}")
+                    continue
+
+        raise RuntimeError(
+            f"Failed to download verified chunk '{chunk_id}' from replicas {ordered_locs}: {errors}"
+        )
+
     def download(self, name: str) -> bytes:
         """Fetch chunk locations from master and read/verify each chunk from any live replica."""
         encoded_name = quote(name.strip("/"), safe="/")
@@ -169,44 +210,17 @@ class FSClient:
             meta = meta_resp.json()
             chunks = sorted(meta.get("chunks", []), key=lambda c: c["index"])
 
-            parts: list[bytes] = []
-            for ch in chunks:
-                chunk_id = ch["chunk_id"]
-                expected_sha = (ch.get("sha256") or "").lower()
-                expected_size = int(ch["size_bytes"])
-                locs = ch.get("locations", [])
-
-                fetched: bytes | None = None
-                errors: list[str] = []
-                for srv in locs:
-                    url = f"{self._chunk_base_url(srv)}/chunk/{quote(chunk_id, safe='')}"
-                    try:
-                        resp = client.get(url)
-                        if resp.status_code != 200:
-                            errors.append(f"{srv}:HTTP_{resp.status_code}")
-                            continue
-                        chunk_bytes = resp.content
-                        if len(chunk_bytes) != expected_size:
-                            errors.append(f"{srv}:size_mismatch")
-                            continue
-                        if expected_sha:
-                            actual_sha = hashlib.sha256(chunk_bytes).hexdigest()
-                            if actual_sha != expected_sha:
-                                errors.append(f"{srv}:checksum_mismatch")
-                                continue
-                        fetched = chunk_bytes
-                        break
-                    except Exception as exc:
-                        errors.append(f"{srv}:{exc}")
-                        continue
-
-                if fetched is None:
-                    raise RuntimeError(
-                        f"Failed to download verified chunk '{chunk_id}' from replicas {locs}: {errors}"
-                    )
-                parts.append(fetched)
-
-            return b"".join(parts)
+        parts: list[bytes] = []
+        for ch in chunks:
+            parts.append(
+                self.download_chunk(
+                    chunk_id=ch["chunk_id"],
+                    locations=ch.get("locations", []),
+                    expected_sha256=ch.get("sha256"),
+                    expected_size=int(ch["size_bytes"]),
+                )
+            )
+        return b"".join(parts)
 
     def list_files(self) -> list[dict[str, Any]]:
         with self._make_client() as client:

@@ -113,6 +113,19 @@ FS Chunk Server (port 7200):
 - GET /chunk/{id} -> raw chunk bytes with headers X-Sha256 and X-Node
 - DELETE /chunk/{id} -> {status, chunk_id, node}
 - POST /chunk/{id}/replicate body: {to} -> pushes chunk and X-Sha256 to target chunk server
+Batch Master (port 7300):
+- GET /health -> status, service, jobs_count, alive_workers, dead_workers
+- POST /jobs body: {type, input, reducers} -> creates wordcount job with one map task per FS chunk
+- GET /jobs -> {jobs, count}
+- GET /jobs/{id} -> job state, locality metrics, and tasks (state, worker, start, end, locality, outputs)
+- GET /tasks/next?worker=NAME -> assigns next pending map task preferring worker's zone (locality_hit)
+- POST /tasks/{id}/done body: {outputs} -> marks task completed and stores partition output metadata
+- POST /tasks/{id}/failed body: {error} -> marks task and job failed
+- POST /heartbeat body: {worker, zone, running_tasks} -> updates worker liveness (dead after 6s)
+- GET /workers -> {workers, alive_count, dead_count}
+Batch Worker (port 7310):
+- GET /health -> status, service, node, zone, running_tasks, completed_tasks
+- GET /inter/{job}/{task}/{part} -> intermediate partitioned wordcount JSON from /data/inter
 
 ## 8. config.yaml (single source of settings) 
 cluster (api_replicas 3, min 2, max 8), health (interval_s 1, suspect_after 2, fail_after 3, timeout_s 0.8), autoscale (scale_up_cpu 75, scale_down_cpu 35, up_window_s 5, down_window_s 30, cooldown_s 20, mode reactive), storage (n 3, w 2, r 2, mode strong), sla (availability 99.9, p95_ms 250, p99_ms 500), tenants (gold, silver, bronze). Services read it through sentinel_common.config. No settings hardcoded in code. 

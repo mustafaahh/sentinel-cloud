@@ -278,6 +278,108 @@ services:
     volumes:
       - chunk-6-data:/data
 
+  batch-master:
+    build:
+      context: .
+      dockerfile: services/batch_master/Dockerfile
+    image: sentinel-cloud-batch-master:latest
+    container_name: batch-master
+    mem_limit: 192m
+    ports:
+      - "7300:7300"
+    depends_on:
+      - fs-master
+    environment:
+      - FS_MASTER_URL=http://fs-master:7100
+      - BATCH_PORT=7300
+    networks:
+      - sentinel_data
+
+  worker-1: &worker-service
+    build:
+      context: .
+      dockerfile: services/batch_worker/Dockerfile
+    image: sentinel-cloud-batch-worker:latest
+    container_name: worker-1
+    mem_limit: 128m
+    ports:
+      - "7311:7310"
+    depends_on:
+      - batch-master
+      - fs-master
+    environment:
+      - NODE_NAME=worker-1
+      - ZONE=zone-a
+      - DATA_DIR=/data
+      - BATCH_MASTER_URL=http://batch-master:7300
+      - FS_MASTER_URL=http://fs-master:7100
+      - WORKER_PORT=7310
+    labels:
+      sentinel.managed: "true"
+      sentinel.role: "worker"
+      sentinel.zone: "zone-a"
+    volumes:
+      - worker-1-data:/data
+    networks:
+      - sentinel_data
+
+  worker-2:
+    <<: *worker-service
+    container_name: worker-2
+    ports:
+      - "7312:7310"
+    environment:
+      - NODE_NAME=worker-2
+      - ZONE=zone-b
+      - DATA_DIR=/data
+      - BATCH_MASTER_URL=http://batch-master:7300
+      - FS_MASTER_URL=http://fs-master:7100
+      - WORKER_PORT=7310
+    labels:
+      sentinel.managed: "true"
+      sentinel.role: "worker"
+      sentinel.zone: "zone-b"
+    volumes:
+      - worker-2-data:/data
+
+  worker-3:
+    <<: *worker-service
+    container_name: worker-3
+    ports:
+      - "7313:7310"
+    environment:
+      - NODE_NAME=worker-3
+      - ZONE=zone-c
+      - DATA_DIR=/data
+      - BATCH_MASTER_URL=http://batch-master:7300
+      - FS_MASTER_URL=http://fs-master:7100
+      - WORKER_PORT=7310
+    labels:
+      sentinel.managed: "true"
+      sentinel.role: "worker"
+      sentinel.zone: "zone-c"
+    volumes:
+      - worker-3-data:/data
+
+  worker-4:
+    <<: *worker-service
+    container_name: worker-4
+    ports:
+      - "7314:7310"
+    environment:
+      - NODE_NAME=worker-4
+      - ZONE=zone-a
+      - DATA_DIR=/data
+      - BATCH_MASTER_URL=http://batch-master:7300
+      - FS_MASTER_URL=http://fs-master:7100
+      - WORKER_PORT=7310
+    labels:
+      sentinel.managed: "true"
+      sentinel.role: "worker"
+      sentinel.zone: "zone-a"
+    volumes:
+      - worker-4-data:/data
+
 volumes:
   storage-1-data:
   storage-2-data:
@@ -289,6 +391,10 @@ volumes:
   chunk-4-data:
   chunk-5-data:
   chunk-6-data:
+  worker-1-data:
+  worker-2-data:
+  worker-3-data:
+  worker-4-data:
 
 networks:
   sentinel-net:
