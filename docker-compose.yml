@@ -73,6 +73,8 @@ services:
     mem_limit: 192m
     ports:
       - "9000:9000"
+    environment:
+      - FS_MASTER_URL=http://fs-master:7100
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./gateway/generated:/gateway/generated
@@ -160,6 +162,7 @@ services:
     environment:
       - DATA_DIR=/data
       - CONFIG_PATH=/app/config.yaml
+      - CONTROLLER_URL=http://controller:9000
     volumes:
       - fs-master-data:/data
     networks:

@@ -26,6 +26,7 @@ def record_heartbeat_locked(
     used_bytes: int,
     chunk_ids: list[str],
     now: float,
+    corrupt_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Upsert chunk server liveness, disk usage, and reported chunk inventory."""
     srv = server.strip()
@@ -35,7 +36,8 @@ def record_heartbeat_locked(
     if used_bytes < 0:
         raise ValueError("used_bytes must be non-negative")
 
-    unique_chunks = sorted(set(str(c) for c in chunk_ids))
+    corrupt_set = {str(c) for c in (corrupt_ids or []) if str(c).strip()}
+    unique_chunks = sorted({str(c) for c in chunk_ids} - corrupt_set)
     conn.execute(
         """
         INSERT INTO servers (server, zone, used_bytes, chunk_ids, last_seen, state)
@@ -57,6 +59,7 @@ def record_heartbeat_locked(
         "state": "alive",
         "used_bytes": int(used_bytes),
         "chunk_count": len(unique_chunks),
+        "corrupt_ids": sorted(corrupt_set),
         "last_seen": now,
     }
 
@@ -129,5 +132,6 @@ def build_cluster_status_locked(
         "chunk_size_kb": chunk_size_kb,
         "chunks": chunks_detail,
         "chunk_replica_counts": replica_counts,
+        "under_replicated_count": len(under_replicated),
         "under_replicated_chunks": under_replicated,
     }

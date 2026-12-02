@@ -60,8 +60,8 @@ API service (port 8000):
 - GET /kv/{key} -> value, version, ts, acks, nodes_answered, quorum_met, served_by (503 if quorum not met)
 Controller (port 9000): 
 - GET /api/nodes, GET /api/nodes/{name}, POST /api/nodes/{name}/kill 
-- GET /api/events?limit=100, WebSocket /ws (pushes every event and node change) 
-- POST /api/chaos/{action} -> apply chaos action: kill_api, kill_storage, delay, drop, cpu_stress, spike, recover_all, partition_storage, heal_partition (stubbed 501: kill_chunk)
+- GET /events?limit=100, POST /api/events/ingest, WebSocket /ws (pushes every event and node change) 
+- POST /api/chaos/{action} -> apply chaos action: kill_api, kill_storage, kill_chunk, corrupt_chunk, delay, drop, cpu_stress, spike, recover_all, partition_storage, heal_partition
 - GET /api/chaos/active -> list active chaos faults with seconds remaining
 - GET /api/metrics/summary -> latest aggregated metrics summary (rps, error_rate, p50, p95, p99, cpu_percent, healthy_nodes)
 - GET /api/metrics/history?seconds=120 -> list of metrics summary points for the given past seconds (max 600)
@@ -81,6 +81,10 @@ Controller (port 9000):
 - GET /api/storage/overview -> per-node state, key count, and stats across storage nodes
 - GET /api/storage/key/{key} -> value and version for a key on each storage node side by side
 - POST /api/storage/test-write -> execute a test write (key, value) through an active API node
+- GET /api/fs/cluster -> proxy FS Master cluster status (servers, under_replicated_count, under_replicated_chunks)
+- GET /api/fs/files -> proxy FS Master file list
+- POST /api/fs/upload -> multipart file upload proxied to FS Master and chunk servers
+- GET /api/fs/download/{name} -> stream verified file bytes from Sentinel FS with X-Sha256 header
 Storage node (port 7000):
 - GET /health -> status, node
 - GET /store -> list keys with versions; supports ?after_key= and ?limit=
@@ -101,13 +105,14 @@ FS Master (port 7100):
 - GET /files -> {files, count}
 - GET /files/{name} -> file metadata with chunks and locations
 - DELETE /files/{name} -> {status, name}
-- POST /heartbeat body: {server, zone, used_bytes, chunk_ids} -> updates chunk server last_seen and inventory (dead after 6s without heartbeat)
-- GET /cluster -> servers (state, used_bytes, chunk_count, last_seen), alive_count, dead_count, chunk_replica_counts, chunks, under_replicated_chunks
+- POST /heartbeat body: {server, zone, used_bytes, chunk_ids, corrupt_ids} -> updates chunk server last_seen/inventory (dead after 6s) and drops reported corrupt_ids
+- GET /cluster -> servers (state, used_bytes, chunk_count, last_seen), alive_count, dead_count, chunk_replica_counts, chunks, under_replicated_count, under_replicated_chunks
 FS Chunk Server (port 7200):
 - GET /health -> status, service, node, zone, chunk_count, used_bytes
 - PUT /chunk/{id} raw bytes (headers: X-Sha256, optional X-Forward-To) -> verifies SHA-256, stores under /data/chunks, and forwards down pipeline before acknowledging
 - GET /chunk/{id} -> raw chunk bytes with headers X-Sha256 and X-Node
 - DELETE /chunk/{id} -> {status, chunk_id, node}
+- POST /chunk/{id}/replicate body: {to} -> pushes chunk and X-Sha256 to target chunk server
 
 ## 8. config.yaml (single source of settings) 
 cluster (api_replicas 3, min 2, max 8), health (interval_s 1, suspect_after 2, fail_after 3, timeout_s 0.8), autoscale (scale_up_cpu 75, scale_down_cpu 35, up_window_s 5, down_window_s 30, cooldown_s 20, mode reactive), storage (n 3, w 2, r 2, mode strong), sla (availability 99.9, p95_ms 250, p99_ms 500), tenants (gold, silver, bronze). Services read it through sentinel_common.config. No settings hardcoded in code. 

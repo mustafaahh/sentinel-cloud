@@ -274,13 +274,79 @@ class FSMasterStore:
                 conn.close()
 
     def record_heartbeat(
-        self, server: str, zone: str, used_bytes: int, chunk_ids: list[str]
+        self,
+        server: str,
+        zone: str,
+        used_bytes: int,
+        chunk_ids: list[str],
+        corrupt_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             now = self._time_fn()
             conn = self._connect()
             try:
-                return record_heartbeat_locked(conn, server, zone, used_bytes, chunk_ids, now)
+                return record_heartbeat_locked(
+                    conn, server, zone, used_bytes, chunk_ids, now, corrupt_ids=corrupt_ids
+                )
+            finally:
+                conn.close()
+
+    def record_replicated_chunk(
+        self, chunk_id: str, target_server: str, size_bytes: int
+    ) -> list[str]:
+        """Record a newly replicated chunk on ``target_server`` and update chunk locations."""
+        with self._lock:
+            now = self._time_fn()
+            conn = self._connect()
+            try:
+                srv_row = conn.execute(
+                    "SELECT chunk_ids, used_bytes FROM servers WHERE server = ?",
+                    (target_server,),
+                ).fetchone()
+                if srv_row is not None:
+                    cids = set(json.loads(srv_row["chunk_ids"]))
+                    new_used = int(srv_row["used_bytes"])
+                    if chunk_id not in cids:
+                        cids.add(chunk_id)
+                        new_used += int(size_bytes)
+                    conn.execute(
+                        "UPDATE servers SET chunk_ids = ?, used_bytes = ? WHERE server = ?",
+                        (json.dumps(sorted(cids)), new_used, target_server),
+                    )
+
+                alive_rows = conn.execute(
+                    "SELECT server, chunk_ids FROM servers WHERE state = 'alive'"
+                ).fetchall()
+                alive_holders = {
+                    r["server"]
+                    for r in alive_rows
+                    if chunk_id in json.loads(r["chunk_ids"])
+                }
+                alive_holders.add(target_server)
+
+                c_row = conn.execute(
+                    "SELECT locations FROM chunks WHERE chunk_id = ?", (chunk_id,)
+                ).fetchone()
+                if c_row is None:
+                    conn.commit()
+                    return sorted(alive_holders)
+
+                old_locs = json.loads(c_row["locations"])
+                updated_locs = [loc for loc in old_locs if loc in alive_holders]
+                for holder in sorted(alive_holders):
+                    if holder not in updated_locs:
+                        updated_locs.append(holder)
+
+                op = {
+                    "op": "update_chunk_locations",
+                    "ts": now,
+                    "chunk_id": chunk_id,
+                    "locations": updated_locs,
+                }
+                append_oplog(self.oplog_path, op)
+                apply_op(conn, op)
+                conn.commit()
+                return updated_locs
             finally:
                 conn.close()
 

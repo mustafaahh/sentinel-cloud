@@ -102,6 +102,11 @@ def apply_op(conn: sqlite3.Connection, op: dict[str, Any]) -> None:
     elif kind == "delete_file":
         conn.execute("DELETE FROM chunks WHERE file_name = ?", (op["name"],))
         conn.execute("DELETE FROM files WHERE name = ?", (op["name"],))
+    elif kind == "update_chunk_locations":
+        conn.execute(
+            "UPDATE chunks SET locations = ? WHERE chunk_id = ?",
+            (json.dumps(op["locations"]), op["chunk_id"]),
+        )
 
 
 def init_and_replay(conn: sqlite3.Connection, oplog_path: Path) -> int:

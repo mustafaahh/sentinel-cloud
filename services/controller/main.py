@@ -13,7 +13,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 import docker
-from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -27,7 +27,15 @@ from upstreams import write_upstreams_conf
 
 try:
     from checker import checker
-    from docker_manager import set_docker_client, start_storage
+    from chunk_recovery import ChunkRecoveryManager
+    from docker_manager import set_docker_client, start_chunk, start_storage
+    from fs_proxy import (
+        download_fs_file,
+        fetch_fs_cluster,
+        fetch_fs_files,
+        parse_multipart_upload,
+        upload_fs_file,
+    )
     from storage_lab import (
         execute_test_write,
         fetch_all_storage_records,
@@ -37,7 +45,15 @@ try:
     from storage_recovery import StorageRecoveryManager
 except ImportError:
     from app.checker import checker  # type: ignore[no-redef]
-    from app.docker_manager import set_docker_client, start_storage  # type: ignore[no-redef]
+    from app.chunk_recovery import ChunkRecoveryManager  # type: ignore[no-redef]
+    from app.docker_manager import set_docker_client, start_chunk, start_storage  # type: ignore[no-redef]
+    from app.fs_proxy import (  # type: ignore[no-redef]
+        download_fs_file,
+        fetch_fs_cluster,
+        fetch_fs_files,
+        parse_multipart_upload,
+        upload_fs_file,
+    )
     from app.storage_lab import (  # type: ignore[no-redef]
         execute_test_write,
         fetch_all_storage_records,
@@ -159,6 +175,24 @@ storage_recovery = StorageRecoveryManager(
 async def replace_storage_node(failed_node_name: str) -> bool:
     """Recover a single failed storage node while preserving its named volume."""
     return await storage_recovery.recover(failed_node_name)
+
+
+async def _check_chunk_health_async(name: str) -> tuple[bool, bool, float]:
+    return await asyncio.to_thread(check_node_health, name, "chunk")
+
+
+chunk_recovery = ChunkRecoveryManager(
+    node_getter=lambda: nodes,
+    event_adder=lambda **kw: add_event(**kw),
+    node_notifier=lambda n: notify_node_changed(n),
+    start_chunk_fn=lambda name, zone: asyncio.to_thread(start_chunk, name, zone),
+    health_checker=_check_chunk_health_async,
+)
+
+
+async def replace_chunk_node(failed_node_name: str) -> bool:
+    """Wait 10s then restart a dead chunk server with its exact name and volume."""
+    return await chunk_recovery.recover(failed_node_name)
 
 
 def node_to_dict(n: NodeState) -> dict:
@@ -667,6 +701,8 @@ async def health_monitor_loop():
             for node in newly_failed:
                 if node.role == "storage":
                     asyncio.create_task(replace_storage_node(node.name))
+                elif node.role == "chunk":
+                    asyncio.create_task(replace_chunk_node(node.name))
                 elif node.role == "api":
                     asyncio.create_task(replace_node(node.name))
         except Exception as e:
@@ -686,6 +722,14 @@ async def cluster_size_check_loop():
             ]
             if failed_storage and not storage_recovery.is_recovering():
                 asyncio.create_task(replace_storage_node(failed_storage[0]))
+
+            for chunk_node in list(nodes.values()):
+                if (
+                    chunk_node.role == "chunk"
+                    and chunk_node.state == "failed"
+                    and not chunk_recovery.is_recovering(chunk_node.name)
+                ):
+                    asyncio.create_task(replace_chunk_node(chunk_node.name))
 
             if replacement_lock.locked() or autoscaler.is_scaling:
                 continue
@@ -806,6 +850,8 @@ class EventCreate(BaseModel):
 
 @app.post("/api/events")
 @app.post("/events")
+@app.post("/api/events/ingest")
+@app.post("/events/ingest")
 def post_event(evt: EventCreate):
     event = add_event(
         event_type=evt.type,
@@ -1218,6 +1264,65 @@ async def post_storage_test_write(body: StorageTestWriteBody):
     status_code = int(result.get("status_code", 503))
     content = result.get("data") if "data" in result else {"error": result.get("error", "write_failed")}
     return JSONResponse(status_code=status_code, content=content)
+
+
+# ---------------------------------------------------------------------------
+# Sentinel FS Proxy Endpoints (P22)
+# ---------------------------------------------------------------------------
+@app.get("/api/fs/cluster")
+async def get_fs_cluster():
+    try:
+        return await fetch_fs_cluster()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"FS Master error: {exc}") from exc
+
+
+@app.get("/api/fs/files")
+async def get_fs_files():
+    try:
+        return await fetch_fs_files()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"FS Master error: {exc}") from exc
+
+
+@app.post("/api/fs/upload")
+async def post_fs_upload(request: Request, name: Optional[str] = Query(default=None)):
+    content_type = request.headers.get("content-type", "")
+    raw_body = await request.body()
+    try:
+        remote_name, file_bytes = parse_multipart_upload(
+            content_type, raw_body, fallback_name=name
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    try:
+        return await upload_fs_file(remote_name, file_bytes)
+    except Exception as exc:
+        msg = str(exc)
+        if "(409)" in msg:
+            raise HTTPException(status_code=409, detail=msg) from exc
+        if "(503)" in msg:
+            raise HTTPException(status_code=503, detail=msg) from exc
+        raise HTTPException(status_code=502, detail=msg) from exc
+
+
+@app.get("/api/fs/download/{name:path}")
+async def get_fs_download(name: str):
+    try:
+        data, sha256 = await download_fs_file(name)
+        return Response(
+            content=data,
+            media_type="application/octet-stream",
+            headers={
+                "X-Sha256": sha256,
+                "Content-Disposition": f'attachment; filename="{Path(name).name}"',
+            },
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.websocket("/ws")

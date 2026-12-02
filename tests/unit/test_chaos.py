@@ -202,15 +202,71 @@ def test_kill_api(tmp_path):
     asyncio.run(_run())
 
 
-def test_501_unsupported_actions(tmp_path):
+def test_kill_chunk_and_corrupt_chunk(tmp_path):
     async def _run():
-        engine, _, _, _, _ = make_test_setup(tmp_path)
+        log_file = tmp_path / "events.log"
+        bus = EventBus(log_path=str(log_file))
+        nodes = {
+            "api-1": DummyNode(name="api-1", role="api", zone="zone-a", state="healthy"),
+            "chunk-1": DummyNode(name="chunk-1", role="chunk", zone="zone-a", state="healthy"),
+            "chunk-2": DummyNode(name="chunk-2", role="chunk", zone="zone-b", state="healthy"),
+            "chunk-3": DummyNode(name="chunk-3", role="chunk", zone="zone-c", state="healthy"),
+        }
+        docker_fake = FakeDockerClient(["api-1", "chunk-1", "chunk-2", "chunk-3"])
+        corrupted: list[tuple[str, str]] = []
 
-        for act in ["kill_chunk"]:
-            with pytest.raises(HTTPException) as exc:
-                await engine.apply(act)
-            assert exc.value.status_code == 501
-            assert "not built yet" in exc.value.detail
+        async def fake_corrupt(node: str, chunk_id: str):
+            corrupted.append((node, chunk_id))
+
+        async def fake_cluster():
+            return {
+                "chunks": {
+                    "big.bin_chunk_0": {
+                        "actual_servers": ["chunk-1", "chunk-2", "chunk-3"],
+                        "locations": ["chunk-1", "chunk-2", "chunk-3"],
+                    }
+                }
+            }
+
+        engine = ChaosEngine(
+            node_getter=lambda: nodes,
+            event_bus=bus,
+            docker_client=docker_fake,
+            chunk_corruptor=fake_corrupt,
+            fs_cluster_fetcher=fake_cluster,
+        )
+
+        # kill_chunk explicit and random
+        res1 = await engine.apply("kill_chunk", {"node": "chunk-1"})
+        assert res1 == {"status": "applied", "action": "kill_chunk", "node": "chunk-1"}
+        assert docker_fake.containers.get("chunk-1").stopped is True
+        nodes["chunk-1"].state = "failed"
+
+        res2 = await engine.apply("kill_chunk", {})
+        assert res2["status"] == "applied"
+        assert res2["node"] in ("chunk-2", "chunk-3")
+
+        # corrupt_chunk with omitted chunk_id resolves from cluster
+        c1 = await engine.apply("corrupt_chunk", {"node": "chunk-2"})
+        assert c1 == {
+            "status": "applied",
+            "action": "corrupt_chunk",
+            "node": "chunk-2",
+            "chunk_id": "big.bin_chunk_0",
+        }
+        assert corrupted == [("chunk-2", "big.bin_chunk_0")]
+
+        # corrupt_chunk with explicit chunk_id
+        c2 = await engine.apply(
+            "corrupt_chunk", {"node": "chunk-3", "chunk_id": "explicit_chunk_9"}
+        )
+        assert c2["chunk_id"] == "explicit_chunk_9"
+        assert corrupted[-1] == ("chunk-3", "explicit_chunk_9")
+
+        # Unknown chunk node -> 422
+        with pytest.raises(HTTPException) as exc:
+            await engine.apply("kill_chunk", {"node": "api-1"})
+        assert exc.value.status_code == 422
 
     asyncio.run(_run())
 

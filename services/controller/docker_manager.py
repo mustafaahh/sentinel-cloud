@@ -8,13 +8,16 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from typing import Any, Optional
 
 logger = logging.getLogger("docker_manager")
 
 _DEFAULT_STORAGE_IMAGE = "sentinel-cloud-storage:latest"
+_DEFAULT_CHUNK_IMAGE = "sentinel-cloud-fs-chunk:latest"
 _DEFAULT_DATA_NETWORK = "sentinel_data"
 _DEFAULT_STORAGE_NODES = "storage-1,storage-2,storage-3"
+_DEFAULT_FS_MASTER_URL = "http://fs-master:7100"
 _DEFAULT_DATA_DIR = "/data"
 _DEFAULT_PROJECT = "sentinel-cloud"
 
@@ -192,4 +195,130 @@ def start_storage(
         "volume": resolved_vol,
         "network": resolved_net,
         "image": resolved_img,
+    }
+
+
+def _extract_chunk_metadata(
+    container: Any, data_dir: str
+) -> tuple[Optional[str], Optional[str], Optional[str], Optional[int]]:
+    """Return (volume_name, image_name, fs_master_url, host_port) from an existing chunk container."""
+    vol_name, image_name, _ = _extract_container_metadata(container, data_dir)
+    fs_master_url: Optional[str] = None
+    host_port: Optional[int] = None
+
+    attrs = getattr(container, "attrs", None) or {}
+    config = attrs.get("Config") or {}
+    for entry in config.get("Env") or []:
+        if isinstance(entry, str) and entry.startswith("FS_MASTER_URL="):
+            fs_master_url = entry.split("=", 1)[1]
+            break
+
+    bindings = (attrs.get("HostConfig") or {}).get("PortBindings") or {}
+    for b in bindings.get("7200/tcp") or []:
+        hp = b.get("HostPort")
+        if hp and str(hp).isdigit():
+            host_port = int(hp)
+            break
+
+    return vol_name, image_name, fs_master_url, host_port
+
+
+def start_chunk(
+    name: str,
+    zone: str,
+    docker_client: Optional[Any] = None,
+    data_network: Optional[str] = None,
+    image: Optional[str] = None,
+    fs_master_url: Optional[str] = None,
+    volume_name: Optional[str] = None,
+    host_port: Optional[int] = None,
+) -> dict[str, Any]:
+    """Restart chunk container ``name`` with the same name, port binding, and named volume."""
+    client = docker_client if docker_client is not None else _default_client
+    if client is None:
+        raise RuntimeError("Docker client unavailable")
+
+    data_dir = os.environ.get("CHUNK_DATA_DIR", _DEFAULT_DATA_DIR)
+    existing_container: Optional[Any] = None
+    extracted_vol: Optional[str] = None
+    extracted_img: Optional[str] = None
+    extracted_master: Optional[str] = None
+    extracted_port: Optional[int] = None
+
+    try:
+        existing_container = client.containers.get(name)
+        extracted_vol, extracted_img, extracted_master, extracted_port = _extract_chunk_metadata(
+            existing_container, data_dir
+        )
+    except Exception:
+        existing_container = None
+
+    project = _resolve_project_name(client, existing_container)
+    resolved_vol = _resolve_volume_name(
+        client, name, project, explicit_volume=volume_name or extracted_vol
+    )
+    resolved_img = image or extracted_img or os.environ.get("CHUNK_IMAGE", _DEFAULT_CHUNK_IMAGE)
+    resolved_net = data_network or os.environ.get("DATA_NETWORK_NAME", _DEFAULT_DATA_NETWORK)
+    resolved_master = fs_master_url or extracted_master or os.environ.get(
+        "FS_MASTER_URL", _DEFAULT_FS_MASTER_URL
+    )
+    resolved_port = host_port or extracted_port
+    if resolved_port is None:
+        m = re.match(r"^chunk-(\d+)$", name)
+        if m:
+            resolved_port = 7200 + int(m.group(1))
+
+    if existing_container is not None:
+        try:
+            existing_container.stop(timeout=2)
+        except Exception:
+            pass
+        try:
+            existing_container.remove(force=True)
+        except Exception as exc:
+            logger.warning("Error removing old chunk container %s: %s", name, exc)
+
+    logger.info(
+        "Starting chunk container %s (zone=%s, volume=%s, port=%s, image=%s)",
+        name,
+        zone,
+        resolved_vol,
+        resolved_port,
+        resolved_img,
+    )
+
+    run_kwargs: dict[str, Any] = {
+        "image": resolved_img,
+        "name": name,
+        "hostname": name,
+        "detach": True,
+        "network": resolved_net,
+        "mem_limit": "128m",
+        "environment": {
+            "NODE_NAME": name,
+            "ZONE": zone,
+            "DATA_DIR": data_dir,
+            "FS_MASTER_URL": resolved_master,
+        },
+        "labels": {
+            "sentinel.managed": "true",
+            "sentinel.role": "chunk",
+            "sentinel.zone": zone,
+            "com.docker.compose.project": project,
+            "com.docker.compose.service": name,
+        },
+        "volumes": {resolved_vol: {"bind": data_dir, "mode": "rw"}},
+    }
+    if resolved_port is not None:
+        run_kwargs["ports"] = {"7200/tcp": resolved_port}
+
+    client.containers.run(**run_kwargs)
+
+    return {
+        "name": name,
+        "zone": zone,
+        "volume": resolved_vol,
+        "network": resolved_net,
+        "image": resolved_img,
+        "host_port": resolved_port,
     }

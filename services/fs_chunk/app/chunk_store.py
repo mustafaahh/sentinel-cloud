@@ -56,8 +56,11 @@ class ChunkDiskStore:
     def __init__(self, data_dir: str | Path | None = None) -> None:
         base = Path(data_dir) if data_dir is not None else Path(os.environ.get("DATA_DIR", "/data"))
         self.chunks_dir: Path = base / "chunks"
+        self.checksums_dir: Path = base / "checksums"
         self.chunks_dir.mkdir(parents=True, exist_ok=True)
+        self.checksums_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._pending_corrupt: set[str] = set()
 
     def put_chunk(
         self,
@@ -75,6 +78,7 @@ class ChunkDiskStore:
 
         with self._lock:
             self.chunks_dir.mkdir(parents=True, exist_ok=True)
+            self.checksums_dir.mkdir(parents=True, exist_ok=True)
             target = self.chunks_dir / cid
             tmp = self.chunks_dir / f".{cid}.{uuid.uuid4().hex}.tmp"
             try:
@@ -83,6 +87,8 @@ class ChunkDiskStore:
                     f.flush()
                     os.fsync(f.fileno())
                 os.replace(tmp, target)
+                (self.checksums_dir / f"{cid}.sha256").write_text(actual_sha, encoding="utf-8")
+                self._pending_corrupt.discard(cid)
             except Exception:
                 if tmp.exists():
                     try:
@@ -110,7 +116,40 @@ class ChunkDiskStore:
             if not path.is_file():
                 raise ChunkNotFoundError(f"Chunk '{cid}' not found")
             path.unlink()
+            (self.checksums_dir / f"{cid}.sha256").unlink(missing_ok=True)
+            self._pending_corrupt.discard(cid)
             return True
+
+    def scrub(self) -> list[str]:
+        """Recompute SHA-256 of every stored chunk and quarantine/report mismatches."""
+        newly_corrupt: list[str] = []
+        with self._lock:
+            cids = self.inventory()["chunk_ids"]
+        for cid in cids:
+            with self._lock:
+                chunk_path = self.chunks_dir / cid
+                sha_path = self.checksums_dir / f"{cid}.sha256"
+                if not chunk_path.is_file() or not sha_path.is_file():
+                    continue
+                expected = sha_path.read_text(encoding="utf-8").strip().lower()
+                actual = hashlib.sha256(chunk_path.read_bytes()).hexdigest()
+                if actual != expected:
+                    chunk_path.unlink(missing_ok=True)
+                    sha_path.unlink(missing_ok=True)
+                    self._pending_corrupt.add(cid)
+                    newly_corrupt.append(cid)
+        return newly_corrupt
+
+    def peek_corrupt_ids(self) -> list[str]:
+        """Return sorted list of corrupt chunk IDs waiting to be reported in heartbeat."""
+        with self._lock:
+            return sorted(self._pending_corrupt)
+
+    def ack_corrupt_ids(self, chunk_ids: list[str]) -> None:
+        """Clear corrupt chunk IDs after fs-master acknowledges the heartbeat."""
+        with self._lock:
+            for cid in chunk_ids:
+                self._pending_corrupt.discard(cid)
 
     def inventory(self) -> dict[str, Any]:
         """Return sorted chunk IDs, chunk count, and total used bytes on disk."""
@@ -184,4 +223,46 @@ async def store_and_forward(
         **meta,
         "node": node_name,
         "replicated_to": replicated_to,
+    }
+
+
+async def replicate_chunk(
+    store: ChunkDiskStore,
+    chunk_id: str,
+    target: str,
+    node_name: str = "chunk-1",
+    default_port: int = 7200,
+    client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """Push a locally stored chunk and its SHA-256 checksum to a target chunk server."""
+    cid = validate_chunk_id(chunk_id)
+    tgt = target.strip()
+    if not tgt:
+        raise ValueError("Target chunk server 'to' must not be empty")
+
+    data, sha256 = store.get_chunk(cid)
+    target_url = peer_chunk_url(tgt, cid, default_port=default_port)
+    own_client = client is None
+    http_client = client or httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=2.0))
+    try:
+        resp = await http_client.put(target_url, content=data, headers={"X-Sha256": sha256})
+    except Exception as exc:
+        raise PipelineReplicationError(
+            f"Replicate '{cid}' to '{tgt}' failed: {exc}"
+        ) from exc
+    finally:
+        if own_client:
+            await http_client.aclose()
+
+    if resp.status_code != 200:
+        raise PipelineReplicationError(
+            f"Replicate '{cid}' to '{tgt}' returned HTTP {resp.status_code}: {resp.text}"
+        )
+    return {
+        "status": "replicated",
+        "chunk_id": cid,
+        "from": node_name,
+        "to": tgt,
+        "sha256": sha256,
+        "size_bytes": len(data),
     }

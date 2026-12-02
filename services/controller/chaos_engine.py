@@ -22,13 +22,13 @@ except ImportError:
 
 logger = logging.getLogger("chaos_engine")
 
-UNSUPPORTED_ACTIONS = {
-    "kill_chunk",
-}
+UNSUPPORTED_ACTIONS: set[str] = set()
 
 SUPPORTED_ACTIONS = {
     "kill_api",
     "kill_storage",
+    "kill_chunk",
+    "corrupt_chunk",
     "delay",
     "drop",
     "cpu_stress",
@@ -51,7 +51,12 @@ class ChaosEngine:
         loadgen_runner: Optional[Callable[..., Awaitable[Dict[str, Any]]]] = None,
         storage_poster: Optional[Callable[[str, Dict[str, Any]], Awaitable[None]]] = None,
         partition_notifier: Optional[Callable[[list, float], Awaitable[None]]] = None,
+        fs_master_url: Optional[str] = None,
+        chunk_corruptor: Optional[Callable[[str, str], Awaitable[None]]] = None,
+        fs_cluster_fetcher: Optional[Callable[[], Awaitable[Dict[str, Any]]]] = None,
     ):
+        import os
+
         self.node_getter = node_getter
         self.event_bus = event_bus
         self.docker_client = docker_client
@@ -59,6 +64,11 @@ class ChaosEngine:
         self.loadgen_runner = loadgen_runner
         self.storage_poster = storage_poster or self._default_storage_post
         self.partition_notifier = partition_notifier
+        self.fs_master_url = (
+            fs_master_url or os.environ.get("FS_MASTER_URL", "http://fs-master:7100")
+        ).rstrip("/")
+        self.chunk_corruptor = chunk_corruptor
+        self.fs_cluster_fetcher = fs_cluster_fetcher or self._default_fetch_fs_cluster
         self._active_faults: Dict[str, Dict[str, Any]] = {}
         self._tasks: Dict[str, asyncio.Task] = {}
         self._partition_timer_task: Optional[asyncio.Task] = None
@@ -80,6 +90,13 @@ class ChaosEngine:
                 await client.post(url, json=payload)
         except Exception as e:
             logger.warning("Failed to dispatch partition config to storage %s: %s", node, e)
+
+    async def _default_fetch_fs_cluster(self) -> Dict[str, Any]:
+        import httpx
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            resp = await client.get(f"{self.fs_master_url}/cluster")
+            resp.raise_for_status()
+            return resp.json()
 
     def _get_nodes_by_role(self, role: str) -> Dict[str, Any]:
         """Returns all registered nodes matching ``role``."""
@@ -140,6 +157,10 @@ class ChaosEngine:
             return await self._kill_node_by_role(body.get("node"), "api", "API", "kill_api")
         elif action == "kill_storage":
             return await self._kill_node_by_role(body.get("node"), "storage", "storage", "kill_storage")
+        elif action == "kill_chunk":
+            return await self._kill_node_by_role(body.get("node"), "chunk", "chunk", "kill_chunk")
+        elif action == "corrupt_chunk":
+            return await self._apply_corrupt_chunk(body)
         elif action == "recover_all":
             return await self._apply_recover_all()
         elif action == "spike":
@@ -188,6 +209,92 @@ class ChaosEngine:
             data={"action": action, "node": target_node},
         )
         return {"status": "applied", "action": action, "node": target_node}
+
+    async def _apply_corrupt_chunk(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        chunk_nodes = self._get_nodes_by_role("chunk")
+        target_node = body.get("node")
+        chunk_id = body.get("chunk_id")
+
+        if target_node:
+            if target_node not in chunk_nodes:
+                raise HTTPException(status_code=422, detail=f"chunk node {target_node} not found")
+        else:
+            healthy = [n for n, s in chunk_nodes.items() if getattr(s, "state", "") == "healthy"]
+            if not healthy:
+                raise HTTPException(status_code=422, detail="No healthy chunk nodes available to corrupt")
+            target_node = random.choice(healthy)
+
+        if not chunk_id:
+            try:
+                cluster = await self.fs_cluster_fetcher()
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=f"Failed to query fs-master: {exc}") from exc
+
+            chunks_map = cluster.get("chunks") or {}
+            candidates = [
+                cid
+                for cid, info in chunks_map.items()
+                if target_node in (info.get("actual_servers") or info.get("locations") or [])
+            ]
+            if not candidates and not body.get("node"):
+                healthy_set = {
+                    n for n, s in chunk_nodes.items() if getattr(s, "state", "") == "healthy"
+                }
+                for cid, info in chunks_map.items():
+                    holders = [
+                        s for s in (info.get("actual_servers") or []) if s in healthy_set
+                    ]
+                    if holders:
+                        target_node = holders[0]
+                        candidates = [cid]
+                        break
+            if not candidates:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"No chunks found on {target_node} to corrupt",
+                )
+            chunk_id = candidates[0]
+
+        if self.chunk_corruptor is not None:
+            await self.chunk_corruptor(target_node, chunk_id)
+        elif self.docker_client:
+            try:
+                container = await asyncio.to_thread(self.docker_client.containers.get, target_node)
+                cmd = [
+                    "python",
+                    "-c",
+                    (
+                        "from pathlib import Path; import sys; "
+                        "p=Path('/data/chunks')/sys.argv[1]; "
+                        "b=bytearray(p.read_bytes()); "
+                        "b[0]^=0xFF; "
+                        "p.write_bytes(bytes(b))"
+                    ),
+                    str(chunk_id),
+                ]
+                res = await asyncio.to_thread(container.exec_run, cmd)
+                exit_code = getattr(res, "exit_code", 0)
+                if exit_code != 0:
+                    out = getattr(res, "output", b"")
+                    raise RuntimeError(f"exec_run failed (exit={exit_code}): {out}")
+            except HTTPException:
+                raise
+            except Exception as exc:
+                logger.error("Failed to corrupt chunk %s on %s: %s", chunk_id, target_node, exc)
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+        self._emit_event(
+            "chaos_started",
+            f"Corrupted chunk {chunk_id} on {target_node}",
+            node=target_node,
+            data={"action": "corrupt_chunk", "node": target_node, "chunk_id": chunk_id},
+        )
+        return {
+            "status": "applied",
+            "action": "corrupt_chunk",
+            "node": target_node,
+            "chunk_id": chunk_id,
+        }
 
     async def _apply_spike(self, body: Dict[str, Any]) -> Dict[str, Any]:
         rps = body.get("rps", 100)

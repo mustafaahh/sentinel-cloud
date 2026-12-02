@@ -8,6 +8,6 @@ if controller_dir in sys.path:
     sys.path.remove(controller_dir)
 sys.path.insert(0, controller_dir)
 
-from docker_manager import set_docker_client, start_storage  # noqa: E402
+from docker_manager import set_docker_client, start_chunk, start_storage  # noqa: E402
 
-__all__ = ["set_docker_client", "start_storage"]
+__all__ = ["set_docker_client", "start_chunk", "start_storage"]

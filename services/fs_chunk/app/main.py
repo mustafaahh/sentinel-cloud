@@ -11,12 +11,14 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request, Response
+from pydantic import BaseModel
 
 from .chunk_store import (
     ChecksumMismatchError,
     ChunkDiskStore,
     ChunkNotFoundError,
     PipelineReplicationError,
+    replicate_chunk,
     store_and_forward,
 )
 
@@ -46,6 +48,10 @@ _configure_logging()
 logger = logging.getLogger("fs_chunk.main")
 
 
+class ReplicateRequest(BaseModel):
+    to: str
+
+
 async def send_heartbeat_once(
     store: ChunkDiskStore,
     client: httpx.AsyncClient,
@@ -53,17 +59,23 @@ async def send_heartbeat_once(
     node_name: str,
     zone: str,
 ) -> bool:
-    """Send a single heartbeat with current chunk inventory to fs-master."""
+    """Send a single heartbeat with current chunk inventory and any corrupt IDs to fs-master."""
     inv = store.inventory()
+    corrupt_ids = store.peek_corrupt_ids()
     payload = {
         "server": node_name,
         "zone": zone,
         "used_bytes": inv["used_bytes"],
         "chunk_ids": inv["chunk_ids"],
+        "corrupt_ids": corrupt_ids,
     }
     try:
         resp = await client.post(f"{master_url.rstrip('/')}/heartbeat", json=payload)
-        return resp.status_code == 200
+        if resp.status_code == 200:
+            if corrupt_ids:
+                store.ack_corrupt_ids(corrupt_ids)
+            return True
+        return False
     except Exception as exc:
         logger.debug("Heartbeat to %s failed: %s", master_url, exc)
         return False
@@ -75,6 +87,7 @@ def create_app(
     zone: str | None = None,
     master_url: str | None = None,
     heartbeat_interval_s: float | None = None,
+    scrub_interval_s: float | None = None,
     forward_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     """Create the FS Chunk Server FastAPI app."""
@@ -87,6 +100,11 @@ def create_app(
         if heartbeat_interval_s is not None
         else float(os.environ.get("HEARTBEAT_INTERVAL_S", "2.0"))
     )
+    scrub_interval = (
+        scrub_interval_s
+        if scrub_interval_s is not None
+        else float(os.environ.get("SCRUB_INTERVAL_S", "30.0"))
+    )
 
     async def _heartbeat_loop(active_store: ChunkDiskStore, hb_client: httpx.AsyncClient) -> None:
         while True:
@@ -94,6 +112,20 @@ def create_app(
                 active_store, hb_client, resolved_master, resolved_node, resolved_zone
             )
             await asyncio.sleep(hb_interval)
+
+    async def _scrubber_loop(active_store: ChunkDiskStore) -> None:
+        while True:
+            await asyncio.sleep(scrub_interval)
+            try:
+                corrupt = await asyncio.to_thread(active_store.scrub)
+                if corrupt:
+                    logger.warning(
+                        "Scrubber on %s detected corrupt chunks: %s",
+                        resolved_node,
+                        corrupt,
+                    )
+            except Exception as exc:
+                logger.warning("Scrubber error on %s: %s", resolved_node, exc)
 
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI):
@@ -108,12 +140,15 @@ def create_app(
         app_instance.state.fwd_client = fwd_client
         logger.info("FS Chunk Server started (node=%s, zone=%s)", resolved_node, resolved_zone)
         hb_task = asyncio.create_task(_heartbeat_loop(active_store, hb_client))
+        scrub_task = asyncio.create_task(_scrubber_loop(active_store))
         yield
         hb_task.cancel()
-        try:
-            await hb_task
-        except asyncio.CancelledError:
-            pass
+        scrub_task.cancel()
+        for t in (hb_task, scrub_task):
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
         await fwd_client.aclose()
         await hb_client.aclose()
 
@@ -191,6 +226,27 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except ChunkNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @application.post("/chunk/{chunk_id}/replicate")
+    async def post_replicate_chunk(chunk_id: str, body: ReplicateRequest) -> dict[str, Any]:
+        fwd_client = getattr(application.state, "fwd_client", None)
+        try:
+            res = await replicate_chunk(
+                store=_get_store(),
+                chunk_id=chunk_id,
+                target=body.to,
+                node_name=resolved_node,
+                default_port=resolved_port,
+                client=fwd_client,
+            )
+            logger.info("Replicated chunk %s to %s", chunk_id, body.to)
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except ChunkNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PipelineReplicationError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     return application
 
