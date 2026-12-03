@@ -7,9 +7,11 @@ COPY --from=sentinel-cloud-controller:latest /usr/local/bin /usr/local/bin
 
 COPY api/requirements.txt .
 COPY api/main.py .
+COPY config.yaml ./config.yaml
 
-# Quorum client and common version-vector library
+# Quorum client, Redis cache client, and common library
 COPY services/api/app/quorum.py ./quorum.py
+COPY services/api/app/cache.py ./cache.py
 COPY services/common/sentinel_common/ ./sentinel_common/
 
 EXPOSE 8000

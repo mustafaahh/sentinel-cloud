@@ -32,6 +32,10 @@ fs:
   chunk_size_kb: 256
   replication: 3
 
+cache:
+  enabled: true
+  ttl_s: 10
+
 sla:
   availability: 99.9
   p95_ms: 250

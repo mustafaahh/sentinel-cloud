@@ -47,6 +47,7 @@ class ConsistencyChecker:
         ts_start: float,
         ts_end: float,
         node: str,
+        cached: bool = False,
     ) -> None:
         """Synchronously record an operation."""
         rec = {
@@ -58,6 +59,7 @@ class ConsistencyChecker:
             "ts_start": float(ts_start),
             "ts_end": float(ts_end),
             "node": node,
+            "cached": bool(cached),
         }
         self._records.append(rec)
         if len(self._records) > self.max_records:
@@ -73,10 +75,11 @@ class ConsistencyChecker:
         ts_start: float,
         ts_end: float,
         node: str,
+        cached: bool = False,
     ) -> None:
         """Record an operation asynchronously with lock."""
         async with self._lock:
-            self.record_sync(op, key, value, version, ok, ts_start, ts_end, node)
+            self.record_sync(op, key, value, version, ok, ts_start, ts_end, node, cached=cached)
 
     def record_conflict_sync(self, conflict_data: Dict[str, Any]) -> None:
         """Synchronously record a conflict event detected by anti-entropy or quorum."""
@@ -94,45 +97,15 @@ class ConsistencyChecker:
             self._conflicts.clear()
         return {"status": "reset"}
 
-    def analyze(
-        self, storage_records: Optional[Dict[str, Dict[str, Any]]] = None
-    ) -> Dict[str, Any]:
-        """Analyze recorded operations for stale reads and lost writes.
-
-        - A stale read is a successful get that returned a value older than
-          the latest acknowledged put which finished before the get started.
-        - A lost write is an acknowledged put whose value (or a newer one)
-          exists on no storage node at the end.
-        """
-        records_copy = list(self._records)
-        conflicts_copy = list(self._conflicts)
-
-        acked_puts: List[Dict[str, Any]] = []
-        successful_gets: List[Dict[str, Any]] = []
-        failed_ops = 0
-
-        for r in records_copy:
-            if not r.get("ok"):
-                failed_ops += 1
-            if r["op"] == "put" and r.get("ok"):
-                acked_puts.append(r)
-            elif r["op"] == "get" and r.get("ok"):
-                successful_gets.append(r)
-
-        # Group puts by key (both acked and all recorded puts for overlap checks)
-        puts_by_key: Dict[str, List[Dict[str, Any]]] = {}
-        all_puts_by_key: Dict[str, List[Dict[str, Any]]] = {}
-        for r in records_copy:
-            if r["op"] == "put":
-                all_puts_by_key.setdefault(r["key"], []).append(r)
-                if r.get("ok"):
-                    puts_by_key.setdefault(r["key"], []).append(r)
-
+    @staticmethod
+    def _find_stale_reads(
+        gets: List[Dict[str, Any]],
+        puts_by_key: Dict[str, List[Dict[str, Any]]],
+        all_puts_by_key: Dict[str, List[Dict[str, Any]]],
+    ) -> tuple[List[Dict[str, Any]], List[str]]:
         stale_reads: List[Dict[str, Any]] = []
         problems: List[str] = []
-
-        # 1. Stale read analysis
-        for g in successful_gets:
+        for g in gets:
             k = g["key"]
             g_start = g["ts_start"]
             g_end = g.get("ts_end", g_start)
@@ -140,9 +113,7 @@ class ConsistencyChecker:
             if not prior_puts:
                 continue
 
-            # Latest acknowledged put that completed before the get started
             latest_put = max(prior_puts, key=lambda p: (p["ts_end"], p.get("ts_start", 0)))
-
             g_val = g.get("value")
             p_val = latest_put.get("value")
             g_ver = g.get("version")
@@ -174,9 +145,6 @@ class ConsistencyChecker:
                 else:
                     rel = compare(g_ver, p_ver)
                     if rel == "concurrent" and g_val != p_val:
-                        # Concurrent versions are valid only if a put producing g_val
-                        # overlapped with latest_put (in-flight race). If all puts
-                        # producing g_val finished before latest_put started, it is stale.
                         matching_puts = [
                             p
                             for p in all_puts_by_key.get(k, [])
@@ -201,8 +169,9 @@ class ConsistencyChecker:
                     reason = f"GET value '{g_val}' != latest acknowledged PUT value '{p_val}'"
 
             if is_stale:
-                stale_info = {
+                stale_reads.append({
                     "key": k,
+                    "cached": bool(g.get("cached", False)),
                     "get_node": g.get("node"),
                     "get_value": g_val,
                     "get_version": g_ver,
@@ -214,11 +183,54 @@ class ConsistencyChecker:
                     "put_ts_start": ref_put.get("ts_start"),
                     "put_ts_end": ref_put.get("ts_end"),
                     "reason": reason,
-                }
-                stale_reads.append(stale_info)
+                })
                 problems.append(
                     f"Stale read on key '{k}': {reason} (GET started at {g_start:.3f}, PUT ended at {ref_put['ts_end']:.3f})"
                 )
+        return stale_reads, problems
+
+    def analyze(
+        self, storage_records: Optional[Dict[str, Dict[str, Any]]] = None
+    ) -> Dict[str, Any]:
+        """Analyze recorded operations for stale reads and lost writes.
+
+        Cached reads (``cached=True``) are analyzed separately from direct
+        storage reads so cache staleness does not mask storage quorum guarantees.
+        """
+        records_copy = list(self._records)
+        conflicts_copy = list(self._conflicts)
+
+        acked_puts: List[Dict[str, Any]] = []
+        uncached_gets: List[Dict[str, Any]] = []
+        cached_gets: List[Dict[str, Any]] = []
+        failed_ops = 0
+
+        for r in records_copy:
+            if not r.get("ok"):
+                failed_ops += 1
+            if r["op"] == "put" and r.get("ok"):
+                acked_puts.append(r)
+            elif r["op"] == "get" and r.get("ok"):
+                if r.get("cached", False):
+                    cached_gets.append(r)
+                else:
+                    uncached_gets.append(r)
+
+        puts_by_key: Dict[str, List[Dict[str, Any]]] = {}
+        all_puts_by_key: Dict[str, List[Dict[str, Any]]] = {}
+        for r in records_copy:
+            if r["op"] == "put":
+                all_puts_by_key.setdefault(r["key"], []).append(r)
+                if r.get("ok"):
+                    puts_by_key.setdefault(r["key"], []).append(r)
+
+        # 1. Stale read analysis (storage reads vs cached reads separately)
+        stale_reads, problems = self._find_stale_reads(
+            uncached_gets, puts_by_key, all_puts_by_key
+        )
+        cached_stale_reads, _ = self._find_stale_reads(
+            cached_gets, puts_by_key, all_puts_by_key
+        )
 
         # 2. Lost write analysis
         lost_writes: List[Dict[str, Any]] = []
@@ -278,11 +290,17 @@ class ConsistencyChecker:
             "total_ops": len(records_copy),
             "puts": total_puts,
             "gets": total_gets,
+            "uncached_gets": len(uncached_gets),
+            "cached_gets": len(cached_gets),
             "failed_ops": failed_ops,
             "stale_reads": len(stale_reads),
+            "uncached_stale_reads": len(stale_reads),
+            "cached_stale_reads": len(cached_stale_reads),
+            "total_stale_reads": len(stale_reads) + len(cached_stale_reads),
             "lost_writes": len(lost_writes),
             "conflicts": conflicts_count,
             "stale_read_details": stale_reads,
+            "cached_stale_read_details": cached_stale_reads,
             "lost_write_details": lost_writes,
             "problems": problems,
         }

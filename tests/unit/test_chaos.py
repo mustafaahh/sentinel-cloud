@@ -31,6 +31,9 @@ class FakeDockerContainer:
     def stop(self):
         self.stopped = True
 
+    def start(self):
+        self.stopped = False
+
 
 class FakeDockerClient:
     def __init__(self, containers: List[str]):
@@ -352,6 +355,40 @@ def test_kill_worker(tmp_path):
         with pytest.raises(HTTPException) as exc2:
             await engine.apply("kill_worker", {})
         assert exc2.value.status_code == 422
+
+    asyncio.run(_run())
+
+
+def test_kill_cache_timed_and_recover_all(tmp_path):
+    async def _run():
+        log_file = tmp_path / "events.log"
+        bus = EventBus(log_path=str(log_file))
+        nodes = {"api-1": DummyNode(name="api-1", zone="zone-a", state="healthy")}
+        docker_fake = FakeDockerClient(["api-1", "redis"])
+        http_fake = FakeHTTPClient()
+        engine = ChaosEngine(
+            node_getter=lambda: nodes,
+            event_bus=bus,
+            docker_client=docker_fake,
+            http_poster=http_fake.post,
+        )
+
+        res = await engine.apply("kill_cache", {"duration_s": 0.15})
+        assert res["status"] == "applied"
+        assert res["action"] == "kill_cache"
+        assert res["node"] == "redis"
+        assert docker_fake.containers.get("redis").stopped is True
+        assert any(f["action"] == "kill_cache" for f in engine.get_active())
+
+        await asyncio.sleep(0.25)
+        assert docker_fake.containers.get("redis").stopped is False
+        assert len(engine.get_active()) == 0
+
+        # Also verify recover_all restores redis early
+        await engine.apply("kill_cache", {"duration_s": 10})
+        assert docker_fake.containers.get("redis").stopped is True
+        await engine.apply("recover_all", {})
+        assert docker_fake.containers.get("redis").stopped is False
 
     asyncio.run(_run())
 

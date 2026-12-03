@@ -26,6 +26,7 @@ from metrics_collector import MetricsCollector
 from upstreams import write_upstreams_conf
 
 try:
+    from cache_stats import aggregate_cache_stats, load_initial_cache_config
     from checker import checker
     from chunk_recovery import ChunkRecoveryManager
     from docker_manager import set_docker_client, start_chunk, start_storage
@@ -44,6 +45,7 @@ try:
     )
     from storage_recovery import StorageRecoveryManager
 except ImportError:
+    from app.cache_stats import aggregate_cache_stats, load_initial_cache_config  # type: ignore[no-redef]
     from app.checker import checker  # type: ignore[no-redef]
     from app.chunk_recovery import ChunkRecoveryManager  # type: ignore[no-redef]
     from app.docker_manager import set_docker_client, start_chunk, start_storage  # type: ignore[no-redef]
@@ -419,7 +421,14 @@ async def replace_node(failed_node_name: str):
                     detach=True,
                     network=NETWORK_NAME,
                     mem_limit="128m",
-                    environment={"NODE_NAME": new_name, "ZONE": zone},
+                    environment={
+                        "NODE_NAME": new_name,
+                        "ZONE": zone,
+                        "STORAGE_NODES": os.getenv("STORAGE_NODES", "storage-1,storage-2,storage-3"),
+                        "CONTROLLER_URL": os.getenv("CONTROLLER_URL", "http://controller:9000"),
+                        "REDIS_HOST": os.getenv("REDIS_HOST", "redis"),
+                        "REDIS_PORT": os.getenv("REDIS_PORT", "6379"),
+                    },
                     labels={
                         "sentinel.managed": "true",
                         "sentinel.role": "api",
@@ -521,7 +530,14 @@ async def handle_scale_up(target_count: int):
                     detach=True,
                     network=NETWORK_NAME,
                     mem_limit="128m",
-                    environment={"NODE_NAME": new_name, "ZONE": chosen_zone},
+                    environment={
+                        "NODE_NAME": new_name,
+                        "ZONE": chosen_zone,
+                        "STORAGE_NODES": os.getenv("STORAGE_NODES", "storage-1,storage-2,storage-3"),
+                        "CONTROLLER_URL": os.getenv("CONTROLLER_URL", "http://controller:9000"),
+                        "REDIS_HOST": os.getenv("REDIS_HOST", "redis"),
+                        "REDIS_PORT": os.getenv("REDIS_PORT", "6379"),
+                    },
                     labels={
                         "sentinel.managed": "true",
                         "sentinel.role": "api",
@@ -1138,6 +1154,46 @@ def update_storage_config(body: StorageConfigBody):
     return {"status": "updated", **_storage_config}
 
 
+# ---------------------------------------------------------------------------
+# Redis Cache Config & Stats (P25)
+# ---------------------------------------------------------------------------
+_cache_config: dict[str, Any] = load_initial_cache_config()
+
+
+class CacheConfigBody(BaseModel):
+    enabled: Optional[bool] = None
+    ttl_s: Optional[float] = None
+
+
+@app.get("/api/config/cache")
+@app.get("/config/cache")
+def get_cache_config_endpoint():
+    return dict(_cache_config)
+
+
+@app.post("/api/config/cache")
+@app.post("/config/cache")
+def update_cache_config_endpoint(body: CacheConfigBody):
+    data = body.model_dump(exclude_unset=True)
+    if "enabled" in data and data["enabled"] is not None:
+        _cache_config["enabled"] = bool(data["enabled"])
+    if "ttl_s" in data and data["ttl_s"] is not None:
+        _cache_config["ttl_s"] = float(data["ttl_s"])
+    _cache_config["overridden"] = True
+    return {"status": "updated", **_cache_config}
+
+
+@app.get("/api/cache/stats")
+@app.get("/cache/stats")
+async def get_controller_cache_stats():
+    api_names = [
+        n.name
+        for n in nodes.values()
+        if n.role == "api" and n.state in ("healthy", "starting", "suspect")
+    ]
+    return await aggregate_cache_stats(api_names, _cache_config)
+
+
 class SimulateRequest(BaseModel):
     algorithm: str
     jobs: Optional[Any] = None
@@ -1206,6 +1262,7 @@ class CheckerRecordBody(BaseModel):
     ts_start: float
     ts_end: float
     node: str = "api-1"
+    cached: bool = False
 
 
 @app.post("/api/checker/record")
@@ -1220,6 +1277,7 @@ async def post_checker_record(body: CheckerRecordBody):
         ts_start=body.ts_start,
         ts_end=body.ts_end,
         node=body.node,
+        cached=body.cached,
     )
     return {"status": "recorded"}
 

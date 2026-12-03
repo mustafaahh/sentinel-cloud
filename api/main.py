@@ -29,6 +29,7 @@ from quorum import (  # noqa: E402
     poll_config_loop,
     poll_partition_loop,
 )
+from cache import CacheClient, poll_cache_config_loop  # noqa: E402
 
 NODE_NAME = os.getenv("NODE_NAME", "api-unknown")
 ZONE = os.getenv("ZONE", "zone-unknown")
@@ -113,8 +114,9 @@ class KvPutBody(BaseModel):
     value: str
 
 
-# Quorum storage client (singleton)
+# Quorum storage client & Redis cache client (singletons)
 storage_client = StorageClient(node_name=NODE_NAME, zone=ZONE)
+cache_client = CacheClient(node_name=NODE_NAME)
 _checker_client = None
 _bg_checker_tasks: set[asyncio.Task] = set()
 
@@ -129,17 +131,20 @@ async def _get_checker_client():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Start background config and partition pollers
+    # Start background config, cache config, and partition pollers
     poller_task = asyncio.create_task(poll_config_loop())
+    cache_poller_task = asyncio.create_task(poll_cache_config_loop())
     partition_task = asyncio.create_task(poll_partition_loop())
     yield
     poller_task.cancel()
+    cache_poller_task.cancel()
     partition_task.cancel()
     for t in list(_bg_checker_tasks):
         t.cancel()
     _bg_checker_tasks.clear()
     if _checker_client is not None and not _checker_client.is_closed:
         await _checker_client.aclose()
+    await cache_client.close()
     await storage_client.close()
 
 
@@ -262,6 +267,7 @@ def _report_checker_op(
     ts_start: float,
     ts_end: float,
     node: str,
+    cached: bool = False,
 ) -> None:
     """Fire-and-forget report to controller checker endpoint."""
     async def _send() -> None:
@@ -279,6 +285,7 @@ def _report_checker_op(
                     "ts_start": ts_start,
                     "ts_end": ts_end,
                     "node": node,
+                    "cached": bool(cached),
                 },
             )
         except Exception:
@@ -308,6 +315,7 @@ async def kv_put(key: str, request: Request):
 
     try:
         result = await storage_client.put(key, val)
+        await cache_client.invalidate(key)
         ts_end = time.time()
         _report_checker_op(
             op="put",
@@ -318,6 +326,7 @@ async def kv_put(key: str, request: Request):
             ts_start=ts_start,
             ts_end=ts_end,
             node=NODE_NAME,
+            cached=False,
         )
         return result
     except QuorumNotMet as exc:
@@ -361,10 +370,13 @@ async def kv_put(key: str, request: Request):
 
 
 @app.get("/kv/{key}")
-async def kv_get(key: str):
+async def kv_get(key: str, response: Response):
     ts_start = time.time()
     try:
-        result = await storage_client.get(key)
+        result, cache_status = await cache_client.get_or_fetch(
+            key, lambda: storage_client.get(key)
+        )
+        response.headers["X-Cache"] = cache_status
         ts_end = time.time()
         _report_checker_op(
             op="get",
@@ -375,6 +387,7 @@ async def kv_get(key: str):
             ts_start=ts_start,
             ts_end=ts_end,
             node=NODE_NAME,
+            cached=(cache_status == "HIT"),
         )
         return result
     except QuorumNotMet as exc:
@@ -415,3 +428,9 @@ async def kv_get(key: str):
             node=NODE_NAME,
         )
         raise
+
+
+@app.get("/cache/stats")
+@app.get("/cache/stats/")
+async def get_cache_stats():
+    return await cache_client.stats()

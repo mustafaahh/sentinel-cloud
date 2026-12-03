@@ -57,11 +57,12 @@ API service (port 8000):
 - GET /metrics -> Prometheus text 
 - GET/POST /chaos -> read or set delay_ms, drop_pct, cpu_burn 
 - PUT /kv/{key} body value -> acks, nodes_answered, quorum_met, served_by (503 if quorum not met)
-- GET /kv/{key} -> value, version, ts, acks, nodes_answered, quorum_met, served_by (503 if quorum not met)
+- GET /kv/{key} -> value, version, ts, acks, nodes_answered, quorum_met, served_by (503 if quorum not met); sets X-Cache header (HIT, MISS, BYPASS, DISABLED)
+- GET /cache/stats -> per-node cache stats (node, enabled, ttl_s, hits, misses, bypass, hit_ratio, hit_ratio_pct, redis_up)
 Controller (port 9000): 
 - GET /api/nodes, GET /api/nodes/{name}, POST /api/nodes/{name}/kill 
 - GET /events?limit=100, POST /api/events/ingest, WebSocket /ws (pushes every event and node change) 
-- POST /api/chaos/{action} -> apply chaos action: kill_api, kill_storage, kill_chunk, kill_worker, corrupt_chunk, delay, drop, cpu_stress, spike, recover_all, partition_storage, heal_partition
+- POST /api/chaos/{action} -> apply chaos action: kill_api, kill_storage, kill_chunk, kill_worker, kill_cache, corrupt_chunk, delay, drop, cpu_stress, spike, recover_all, partition_storage, heal_partition
 - GET /api/chaos/active -> list active chaos faults with seconds remaining
 - GET /api/metrics/summary -> latest aggregated metrics summary (rps, error_rate, p50, p95, p99, cpu_percent, healthy_nodes)
 - GET /api/metrics/history?seconds=120 -> list of metrics summary points for the given past seconds (max 600)
@@ -75,7 +76,7 @@ Controller (port 9000):
 - GET /api/config/storage -> read storage quorum configuration (n, w, r, mode)
 - POST /api/config/storage -> update storage quorum configuration at runtime
 - GET /api/partition -> get active storage network partition state and groups
-- POST /api/checker/record -> record a /kv operation (op, key, value, version, ok, ts_start, ts_end, node)
+- POST /api/checker/record -> record a /kv operation (op, key, value, version, ok, ts_start, ts_end, node, cached)
 - GET /api/checker/report -> analyze recorded operations and storage nodes for stale reads, lost writes, conflicts, and failed ops
 - POST /api/checker/reset -> clear recorded consistency checker operations and conflicts
 - GET /api/storage/overview -> per-node state, key count, and stats across storage nodes
@@ -85,6 +86,9 @@ Controller (port 9000):
 - GET /api/fs/files -> proxy FS Master file list
 - POST /api/fs/upload -> multipart file upload proxied to FS Master and chunk servers
 - GET /api/fs/download/{name} -> stream verified file bytes from Sentinel FS with X-Sha256 header
+- GET /api/cache/stats -> aggregate cache stats and hit ratio across API nodes and Redis counters
+- GET /api/config/cache -> read cache configuration (enabled, ttl_s)
+- POST /api/config/cache -> update cache configuration (enabled, ttl_s) at runtime
 Storage node (port 7000):
 - GET /health -> status, node
 - GET /store -> list keys with versions; supports ?after_key= and ?limit=
@@ -131,7 +135,7 @@ Batch Worker (port 7310):
 - GET /inter/{job}/{task}/{part} -> intermediate partitioned wordcount JSON from /data/inter
 
 ## 8. config.yaml (single source of settings) 
-cluster (api_replicas 3, min 2, max 8), health (interval_s 1, suspect_after 2, fail_after 3, timeout_s 0.8), autoscale (scale_up_cpu 75, scale_down_cpu 35, up_window_s 5, down_window_s 30, cooldown_s 20, mode reactive), storage (n 3, w 2, r 2, mode strong), sla (availability 99.9, p95_ms 250, p99_ms 500), tenants (gold, silver, bronze). Services read it through sentinel_common.config. No settings hardcoded in code. 
+cluster (api_replicas 3, min 2, max 8), health (interval_s 1, suspect_after 2, fail_after 3, timeout_s 0.8), autoscale (scale_up_cpu 75, scale_down_cpu 35, up_window_s 5, down_window_s 30, cooldown_s 20, mode reactive), storage (n 3, w 2, r 2, mode strong), cache (enabled true, ttl_s 10), sla (availability 99.9, p95_ms 250, p99_ms 500), tenants (gold, silver, bronze). Services read it through sentinel_common.config. No settings hardcoded in code. 
 
 ## 9. Coding rules 
 - Type hints, small files (under 300 lines), simple clear comments 

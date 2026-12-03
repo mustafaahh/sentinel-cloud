@@ -29,6 +29,7 @@ SUPPORTED_ACTIONS = {
     "kill_storage",
     "kill_chunk",
     "kill_worker",
+    "kill_cache",
     "corrupt_chunk",
     "delay",
     "drop",
@@ -55,6 +56,9 @@ class ChaosEngine:
         fs_master_url: Optional[str] = None,
         chunk_corruptor: Optional[Callable[[str, str], Awaitable[None]]] = None,
         fs_cluster_fetcher: Optional[Callable[[], Awaitable[Dict[str, Any]]]] = None,
+        cache_container: Optional[str] = None,
+        cache_stopper: Optional[Callable[[str], Awaitable[None]]] = None,
+        cache_starter: Optional[Callable[[str], Awaitable[None]]] = None,
     ):
         import os
 
@@ -70,6 +74,9 @@ class ChaosEngine:
         ).rstrip("/")
         self.chunk_corruptor = chunk_corruptor
         self.fs_cluster_fetcher = fs_cluster_fetcher or self._default_fetch_fs_cluster
+        self.cache_container = cache_container or os.environ.get("CACHE_CONTAINER", "redis")
+        self.cache_stopper = cache_stopper
+        self.cache_starter = cache_starter
         self._active_faults: Dict[str, Dict[str, Any]] = {}
         self._tasks: Dict[str, asyncio.Task] = {}
         self._partition_timer_task: Optional[asyncio.Task] = None
@@ -162,6 +169,8 @@ class ChaosEngine:
             return await self._kill_node_by_role(body.get("node"), "chunk", "chunk", "kill_chunk")
         elif action == "kill_worker":
             return await self._kill_node_by_role(body.get("node"), "worker", "worker", "kill_worker")
+        elif action == "kill_cache":
+            return await self._apply_kill_cache(duration_s)
         elif action == "corrupt_chunk":
             return await self._apply_corrupt_chunk(body)
         elif action == "recover_all":
@@ -640,11 +649,89 @@ class ChaosEngine:
         )
         return {"status": "healed"}
 
+    async def _stop_cache_container(self) -> None:
+        if self.cache_stopper is not None:
+            await self.cache_stopper(self.cache_container)
+            return
+        if self.docker_client:
+            try:
+                container = await asyncio.to_thread(self.docker_client.containers.get, self.cache_container)
+                await asyncio.to_thread(container.stop)
+            except Exception as exc:
+                logger.error("Failed to stop cache container %s: %s", self.cache_container, exc)
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    async def _start_cache_container(self) -> None:
+        if self.cache_starter is not None:
+            await self.cache_starter(self.cache_container)
+            return
+        if self.docker_client:
+            try:
+                container = await asyncio.to_thread(self.docker_client.containers.get, self.cache_container)
+                await asyncio.to_thread(container.start)
+            except Exception as exc:
+                logger.warning("Failed to restart cache container %s: %s", self.cache_container, exc)
+
+    async def _timer_restart_cache(self, fault_id: str, duration_s: float) -> None:
+        try:
+            await asyncio.sleep(duration_s)
+            await self._start_cache_container()
+            self._active_faults.pop(fault_id, None)
+            self._tasks.pop(fault_id, None)
+            self._emit_event(
+                "chaos_ended",
+                f"Chaos fault kill_cache expired; restarted {self.cache_container}",
+                node=self.cache_container,
+                data={"action": "kill_cache", "node": self.cache_container, "reason": "expired", "fault_id": fault_id},
+            )
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.error("Error in kill_cache timer revert for %s: %s", fault_id, exc)
+
+    async def _apply_kill_cache(self, duration_s: Optional[float]) -> Dict[str, Any]:
+        resolved_dur = 10.0 if duration_s is None else float(duration_s)
+        if resolved_dur <= 0:
+            raise HTTPException(status_code=422, detail="duration_s must be positive")
+
+        await self._stop_cache_container()
+        fault_id = f"chaos_{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        self._active_faults[fault_id] = {
+            "id": fault_id,
+            "action": "kill_cache",
+            "node": self.cache_container,
+            "target_nodes": [self.cache_container],
+            "params": {"duration_s": resolved_dur},
+            "duration_s": resolved_dur,
+            "start_time": now,
+            "end_time": now + resolved_dur,
+        }
+        self._emit_event(
+            "chaos_started",
+            f"Killed cache container {self.cache_container} for {resolved_dur}s",
+            node=self.cache_container,
+            data={"action": "kill_cache", "node": self.cache_container, "duration_s": resolved_dur, "fault_id": fault_id},
+        )
+        self._tasks[fault_id] = asyncio.create_task(
+            self._timer_restart_cache(fault_id, resolved_dur)
+        )
+        return {
+            "status": "applied",
+            "fault_id": fault_id,
+            "action": "kill_cache",
+            "node": self.cache_container,
+            "duration_s": resolved_dur,
+        }
+
     async def _apply_recover_all(self) -> Dict[str, Any]:
         for task in self._tasks.values():
             task.cancel()
         self._tasks.clear()
 
+        had_kill_cache = any(
+            f.get("action") == "kill_cache" for f in self._active_faults.values()
+        )
         cleared_count = len(self._active_faults)
         for fault_id, fault in list(self._active_faults.items()):
             action = fault.get("action", "unknown")
@@ -656,6 +743,9 @@ class ChaosEngine:
                 data={"action": action, "node": node, "reason": "recovered", "fault_id": fault_id},
             )
         self._active_faults.clear()
+
+        if had_kill_cache:
+            await self._start_cache_container()
 
         api_nodes = self.get_api_nodes()
         reset_payload = {"delay_ms": 0, "drop_pct": 0.0, "cpu_burn": False}

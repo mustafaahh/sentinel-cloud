@@ -119,3 +119,15 @@ def get_fs_config(config_path: str | Path | None = None) -> dict[str, int]:
         "chunk_size_kb": int(fs["chunk_size_kb"]),
         "replication": int(fs["replication"]),
     }
+
+
+def get_cache_config(config_path: str | Path | None = None) -> dict[str, Any]:
+    """Return cache settings (enabled, ttl_s) from config.yaml."""
+    cfg = load_config(config_path)
+    cache = cfg.get("cache")
+    if not isinstance(cache, dict):
+        raise KeyError("Missing 'cache' section in config.yaml")
+    return {
+        "enabled": bool(cache["enabled"]),
+        "ttl_s": float(cache["ttl_s"]),
+    }

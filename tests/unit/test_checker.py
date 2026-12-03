@@ -196,3 +196,22 @@ async def test_storage_lab_helpers_with_mock():
         assert key_info["nodes"]["storage-1"]["exists"] is True
         assert key_info["nodes"]["storage-1"]["value"] == "val123"
         assert key_info["in_sync"] is True
+
+
+def test_cached_reads_analyzed_separately(clean_checker):
+    c = clean_checker
+    c.record_sync("put", "k1", "v1", {"api-1": 1}, True, 1.0, 2.0, "api-1")
+    c.record_sync("put", "k1", "v2", {"api-1": 2}, True, 3.0, 4.0, "api-1")
+    # Fresh uncached storage read
+    c.record_sync("get", "k1", "v2", {"api-1": 2}, True, 5.0, 6.0, "api-2", cached=False)
+    # Stale cached read (e.g. TTL served v1)
+    c.record_sync("get", "k1", "v1", {"api-1": 1}, True, 5.0, 5.1, "api-3", cached=True)
+
+    report = c.analyze()
+    assert report["uncached_gets"] == 1
+    assert report["cached_gets"] == 1
+    assert report["stale_reads"] == 0
+    assert report["uncached_stale_reads"] == 0
+    assert report["cached_stale_reads"] == 1
+    assert report["total_stale_reads"] == 1
+    assert report["cached_stale_read_details"][0]["cached"] is True
