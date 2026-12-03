@@ -47,3 +47,7 @@ tenants:
   - gold
   - silver
   - bronze
+
+security:
+  enabled: true
+  token_minutes: 60

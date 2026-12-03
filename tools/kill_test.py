@@ -11,14 +11,22 @@ Exits 0 if failures < 2% and recovery < 15 seconds; exits 1 otherwise.
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import json
+from pathlib import Path
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 
+_repo_root = str(Path(__file__).resolve().parent.parent)
+if _repo_root not in sys.path:
+    sys.path.insert(0, _repo_root)
+
+from tools.auth import get_auth_headers  # noqa: E402
+
 GATEWAY_URL = "http://localhost:8080/api/whoami"
-CONTROLLER_NODES_URL = "http://localhost:9000/nodes"
+CONTROLLER_URL = "http://localhost:9000"
+CONTROLLER_NODES_URL = f"{CONTROLLER_URL}/nodes"
 TOTAL_SECONDS = 40
 KILL_AT_SECOND = 10
 TARGET_CONTAINER = "api-2"
@@ -41,10 +49,13 @@ def send_single_request() -> tuple[bool, str]:
         return False, "conn_error"
 
 
-def check_healthy_node_count() -> int:
+def check_healthy_node_count(auth_headers: dict[str, str] | None = None) -> int:
     """Queries controller for number of healthy nodes."""
     try:
-        req = urllib.request.Request(CONTROLLER_NODES_URL, headers={"User-Agent": "Sentinel-KillTest"})
+        headers = {"User-Agent": "Sentinel-KillTest"}
+        if auth_headers:
+            headers.update(auth_headers)
+        req = urllib.request.Request(CONTROLLER_NODES_URL, headers=headers)
         with urllib.request.urlopen(req, timeout=1.0) as resp:
             if resp.status == 200:
                 nodes_data = json.loads(resp.read().decode())
@@ -55,6 +66,7 @@ def check_healthy_node_count() -> int:
 
 
 def main():
+    auth_headers = get_auth_headers(CONTROLLER_URL, role="viewer")
     print(f"Starting kill test: {TOTAL_SECONDS} seconds, {REQ_PER_SECOND} req/s to {GATEWAY_URL}")
     print(f"Container '{TARGET_CONTAINER}' will be stopped at second {KILL_AT_SECOND}...\n")
 
@@ -91,7 +103,7 @@ def main():
 
         # Check for cluster recovery if target was killed
         if kill_time is not None and recovery_time_s is None:
-            healthy_count = check_healthy_node_count()
+            healthy_count = check_healthy_node_count(auth_headers)
             if healthy_count >= 3:
                 recovery_time_s = time.time() - kill_time
                 print(f"*** Cluster recovered: 3 healthy servers back in {recovery_time_s:.2f}s! ***")

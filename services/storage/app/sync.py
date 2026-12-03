@@ -23,6 +23,7 @@ _common = str(Path(__file__).resolve().parent.parent.parent / "common")
 if _common not in sys.path:
     sys.path.insert(0, _common)
 
+from sentinel_common.service_auth import get_service_auth_headers  # noqa: E402
 from sentinel_common.versions import compare  # noqa: E402
 
 try:
@@ -274,7 +275,12 @@ class AntiEntropySyncer:
             "data": evt_data,
         }
         try:
-            await client.post(url, json=payload, timeout=2.0)
+            await client.post(
+                url,
+                json=payload,
+                headers=get_service_auth_headers(self.node_name),
+                timeout=2.0,
+            )
         except Exception as exc:
             logger.debug("Failed to post conflict event to controller: %s", exc)
 

@@ -32,14 +32,25 @@ import urllib.request
 import httpx
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.auth import get_auth_headers  # noqa: E402
+
 GATEWAY_URL = "http://127.0.0.1:8080"
 CONTROLLER_URL = "http://127.0.0.1:9000"
 RESULTS_FILE = REPO_ROOT / "experiments" / "results" / "scaling_compare.csv"
 
 
-def reset_cluster_to_3_replicas(mode: str, horizon_s: int = 15, slope_window_s: int = 10) -> None:
+def reset_cluster_to_3_replicas(
+    mode: str,
+    horizon_s: int = 15,
+    slope_window_s: int = 10,
+    auth_headers: Dict[str, str] | None = None,
+) -> None:
     """Resets the cluster to exactly 3 replicas (api-1, api-2, api-3) and sets autoscale mode."""
     print(f"\n[Reset] Resetting cluster to 3 replicas for mode='{mode}'...")
+    headers = dict(auth_headers or get_auth_headers(CONTROLLER_URL, role="admin"))
 
     # 1. Stop and remove extra containers (api-N where N > 3)
     try:
@@ -78,7 +89,7 @@ def reset_cluster_to_3_replicas(mode: str, horizon_s: int = 15, slope_window_s: 
     req = urllib.request.Request(
         f"{CONTROLLER_URL}/api/config/autoscale",
         data=json.dumps(cfg_payload).encode(),
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", **headers},
     )
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
@@ -91,7 +102,8 @@ def reset_cluster_to_3_replicas(mode: str, horizon_s: int = 15, slope_window_s: 
     t_deadline = time.time() + 20.0
     while time.time() < t_deadline:
         try:
-            with urllib.request.urlopen(f"{CONTROLLER_URL}/api/nodes", timeout=3) as resp:
+            nodes_req = urllib.request.Request(f"{CONTROLLER_URL}/api/nodes", headers=headers)
+            with urllib.request.urlopen(nodes_req, timeout=3) as resp:
                 nodes = json.loads(resp.read().decode())
                 healthy = [n for n in nodes if n.get("state") == "healthy"]
                 if len(healthy) == 3:
@@ -114,9 +126,11 @@ async def run_ramp_test(
     end_rps: float = 400.0,
     duration_s: float = 30.0,
     concurrency_limit: int = 90,
+    auth_headers: Dict[str, str] | None = None,
 ) -> List[Dict[str, Any]]:
     """Runs a 30s load ramp from start_rps to end_rps, sampling p95 and replicas every second."""
     print(f"\n[Test] Running 30s load ramp ({start_rps} -> {end_rps} RPS) for mode='{mode}'...")
+    ctrl_headers = dict(auth_headers or get_auth_headers(controller_url, role="admin"))
 
     def expected_requests(elapsed: float) -> float:
         progress = min(1.0, max(0.0, elapsed / duration_s))
@@ -171,7 +185,7 @@ async def run_ramp_test(
                 # Query healthy replicas count from controller
                 replicas = 3
                 try:
-                    resp = await client.get(f"{controller_url}/api/nodes", timeout=1.5)
+                    resp = await client.get(f"{controller_url}/api/nodes", headers=ctrl_headers, timeout=1.5)
                     if resp.status_code == 200:
                         nodes = resp.json()
                         replicas = len([n for n in nodes if n.get("state") == "healthy"])
@@ -265,15 +279,17 @@ async def async_main():
     args = parser.parse_args()
 
     all_results: List[Dict[str, Any]] = []
+    auth_headers = get_auth_headers(CONTROLLER_URL, role="admin")
 
     # 1. Reactive Mode
-    reset_cluster_to_3_replicas(mode="reactive", horizon_s=args.horizon, slope_window_s=args.slope_window)
+    reset_cluster_to_3_replicas(mode="reactive", horizon_s=args.horizon, slope_window_s=args.slope_window, auth_headers=auth_headers)
     reactive_results = await run_ramp_test(
         mode="reactive",
         start_rps=args.start_rps,
         end_rps=args.end_rps,
         duration_s=args.duration,
         concurrency_limit=90,
+        auth_headers=auth_headers,
     )
     all_results.extend(reactive_results)
 
@@ -282,13 +298,14 @@ async def async_main():
     time.sleep(5.0)
 
     # 2. Predictive Mode
-    reset_cluster_to_3_replicas(mode="predictive", horizon_s=args.horizon, slope_window_s=args.slope_window)
+    reset_cluster_to_3_replicas(mode="predictive", horizon_s=args.horizon, slope_window_s=args.slope_window, auth_headers=auth_headers)
     predictive_results = await run_ramp_test(
         mode="predictive",
         start_rps=args.start_rps,
         end_rps=args.end_rps,
         duration_s=args.duration,
         concurrency_limit=90,
+        auth_headers=auth_headers,
     )
     all_results.extend(predictive_results)
 

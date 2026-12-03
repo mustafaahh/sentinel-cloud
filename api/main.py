@@ -30,6 +30,7 @@ from quorum import (  # noqa: E402
     poll_partition_loop,
 )
 from cache import CacheClient, poll_cache_config_loop  # noqa: E402
+from sentinel_common.service_auth import get_service_auth_headers  # noqa: E402
 
 NODE_NAME = os.getenv("NODE_NAME", "api-unknown")
 ZONE = os.getenv("ZONE", "zone-unknown")
@@ -287,6 +288,7 @@ def _report_checker_op(
                     "node": node,
                     "cached": bool(cached),
                 },
+                headers=get_service_auth_headers(NODE_NAME),
             )
         except Exception:
             pass

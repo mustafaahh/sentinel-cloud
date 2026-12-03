@@ -4,27 +4,39 @@ and about a minute after the spike ends it returns to 3. All events appear in /a
 """
 
 import json
+from pathlib import Path
+import sys
 import time
 import urllib.request
 
+_repo_root = str(Path(__file__).resolve().parent.parent)
+if _repo_root not in sys.path:
+    sys.path.insert(0, _repo_root)
+
+from tools.auth import get_auth_headers  # noqa: E402
+
 CONTROLLER_URL = "http://localhost:9000"
+_AUTH_HEADERS: dict[str, str] = {}
 
 
 def get_json(path):
     url = f"{CONTROLLER_URL}{path}"
-    with urllib.request.urlopen(url, timeout=5) as resp:
+    req = urllib.request.Request(url, headers=dict(_AUTH_HEADERS))
+    with urllib.request.urlopen(req, timeout=5) as resp:
         return json.loads(resp.read().decode())
 
 
 def post_json(path, payload):
     url = f"{CONTROLLER_URL}{path}"
     data = json.dumps(payload).encode()
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json", **_AUTH_HEADERS}
+    req = urllib.request.Request(url, data=data, headers=headers)
     with urllib.request.urlopen(req, timeout=5) as resp:
         return json.loads(resp.read().decode())
 
 
 def main():
+    _AUTH_HEADERS.update(get_auth_headers(CONTROLLER_URL, role="operator"))
     print("=== Step 1: Checking Initial State ===")
     nodes = get_json("/api/nodes")
     healthy = [n for n in nodes if n["state"] == "healthy"]

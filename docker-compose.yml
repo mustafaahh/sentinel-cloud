@@ -15,6 +15,7 @@ services:
       - CONTROLLER_URL=http://controller:9000
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - JWT_SECRET=${JWT_SECRET:-}
     labels:
       sentinel.managed: "true"
       sentinel.role: "api"
@@ -33,6 +34,7 @@ services:
       - CONTROLLER_URL=http://controller:9000
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - JWT_SECRET=${JWT_SECRET:-}
     labels:
       sentinel.managed: "true"
       sentinel.role: "api"
@@ -48,6 +50,7 @@ services:
       - CONTROLLER_URL=http://controller:9000
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - JWT_SECRET=${JWT_SECRET:-}
     labels:
       sentinel.managed: "true"
       sentinel.role: "api"
@@ -83,6 +86,7 @@ services:
       - FS_MASTER_URL=http://fs-master:7100
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - JWT_SECRET=${JWT_SECRET:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./gateway/generated:/gateway/generated
@@ -119,6 +123,7 @@ services:
       - ZONE=zone-a
       - DATA_DIR=/data
       - STORAGE_NODES=storage-1,storage-2,storage-3
+      - JWT_SECRET=${JWT_SECRET:-}
     labels:
       sentinel.managed: "true"
       sentinel.role: "storage"
@@ -136,6 +141,7 @@ services:
       - ZONE=zone-b
       - DATA_DIR=/data
       - STORAGE_NODES=storage-1,storage-2,storage-3
+      - JWT_SECRET=${JWT_SECRET:-}
     labels:
       sentinel.managed: "true"
       sentinel.role: "storage"
@@ -151,6 +157,7 @@ services:
       - ZONE=zone-c
       - DATA_DIR=/data
       - STORAGE_NODES=storage-1,storage-2,storage-3
+      - JWT_SECRET=${JWT_SECRET:-}
     labels:
       sentinel.managed: "true"
       sentinel.role: "storage"
@@ -171,6 +178,7 @@ services:
       - DATA_DIR=/data
       - CONFIG_PATH=/app/config.yaml
       - CONTROLLER_URL=http://controller:9000
+      - JWT_SECRET=${JWT_SECRET:-}
     volumes:
       - fs-master-data:/data
     networks:
@@ -301,6 +309,7 @@ services:
       - FS_MASTER_URL=http://fs-master:7100
       - CONTROLLER_URL=http://controller:9000
       - BATCH_PORT=7300
+      - JWT_SECRET=${JWT_SECRET:-}
     networks:
       - sentinel_data
 

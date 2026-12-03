@@ -9,28 +9,33 @@ import time
 import urllib.request
 from pathlib import Path
 
-# Ensure services/controller/app is on sys.path
-controller_dir = Path(__file__).resolve().parent.parent / "services" / "controller"
+# Ensure services/controller/app and repo root are on sys.path
+repo_root = Path(__file__).resolve().parent.parent
+controller_dir = repo_root / "services" / "controller"
 app_dir = controller_dir / "app"
-for d in (str(controller_dir), str(app_dir)):
+for d in (str(repo_root), str(controller_dir), str(app_dir)):
     if d not in sys.path:
         sys.path.insert(0, d)
 
 from app.scheduler.placement import choose_zone
+from tools.auth import get_auth_headers
 
 CONTROLLER_URL = "http://localhost:9000"
+_AUTH_HEADERS: dict[str, str] = {}
 
 
 def get_json(path: str):
     url = f"{CONTROLLER_URL}{path}"
-    with urllib.request.urlopen(url, timeout=5) as resp:
+    req = urllib.request.Request(url, headers=dict(_AUTH_HEADERS))
+    with urllib.request.urlopen(req, timeout=5) as resp:
         return json.loads(resp.read().decode())
 
 
 def post_json(path: str, payload: dict):
     url = f"{CONTROLLER_URL}{path}"
     data = json.dumps(payload).encode()
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json", **_AUTH_HEADERS}
+    req = urllib.request.Request(url, data=data, headers=headers)
     with urllib.request.urlopen(req, timeout=5) as resp:
         return json.loads(resp.read().decode())
 
@@ -149,6 +154,7 @@ def run_part_2_kill_api_node_placement():
 
 
 def main():
+    _AUTH_HEADERS.update(get_auth_headers(CONTROLLER_URL, role="admin"))
     print("=== RUNNING P12 DONE WHEN VERIFICATION ===")
     run_part_1_sample_workload_simulation()
     run_part_2_kill_api_node_placement()

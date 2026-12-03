@@ -2,20 +2,27 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import statistics
 import sys
 import time
 import httpx
 
+_repo_root = str(Path(__file__).resolve().parent.parent)
+if _repo_root not in sys.path:
+    sys.path.insert(0, _repo_root)
+
+from tools.auth import get_auth_headers  # noqa: E402
+
 GATEWAY_URL = "http://localhost:8080"
 CTRL_URL = "http://localhost:9000"
 
 
-def _wait_healthy(client: httpx.Client) -> None:
+def _wait_healthy(client: httpx.Client, ctrl_headers: dict[str, str]) -> None:
     deadline = time.time() + 30.0
     while time.time() < deadline:
         try:
-            r = client.get(f"{CTRL_URL}/api/nodes")
+            r = client.get(f"{CTRL_URL}/api/nodes", headers=ctrl_headers)
             if r.status_code == 200:
                 apis = [n for n in r.json() if n.get("role") == "api"]
                 if len(apis) >= 3 and all(n.get("state") == "healthy" for n in apis):
@@ -40,9 +47,10 @@ def _bench_reads(client: httpx.Client, key: str, count: int) -> tuple[list[float
 
 
 def main() -> None:
+    ctrl_headers = get_auth_headers(CTRL_URL, role="admin")
     with httpx.Client(timeout=10.0) as client:
-        _wait_healthy(client)
-        client.post(f"{CTRL_URL}/api/checker/reset")
+        _wait_healthy(client, ctrl_headers)
+        client.post(f"{CTRL_URL}/api/checker/reset", headers=ctrl_headers)
 
         ts = int(time.time())
         key_disabled = f"p25_nocache_{ts}"
@@ -52,7 +60,7 @@ def main() -> None:
         assert client.put(f"{GATEWAY_URL}/kv/{key_cached}", json={"value": "val_b"}).status_code == 200
 
         # 1. Baseline with cache.enabled = false
-        r_cfg_off = client.post(f"{CTRL_URL}/api/config/cache", json={"enabled": False})
+        r_cfg_off = client.post(f"{CTRL_URL}/api/config/cache", json={"enabled": False}, headers=ctrl_headers)
         assert r_cfg_off.status_code == 200, r_cfg_off.text
         time.sleep(1.5)
 
@@ -63,13 +71,13 @@ def main() -> None:
         print(f"Cache DISABLED (100 reads): mean={avg_off:.2f}ms, p50={p50_off:.2f}ms, total={sum(lats_off):.1f}ms")
 
         # 2. Enabled with ttl_s = 10 -> 100 reads of same key
-        r_cfg_on = client.post(f"{CTRL_URL}/api/config/cache", json={"enabled": True, "ttl_s": 10})
+        r_cfg_on = client.post(f"{CTRL_URL}/api/config/cache", json={"enabled": True, "ttl_s": 10}, headers=ctrl_headers)
         assert r_cfg_on.status_code == 200, r_cfg_on.text
         time.sleep(1.5)
 
-        stats_before = client.get(f"{CTRL_URL}/api/cache/stats").json()
+        stats_before = client.get(f"{CTRL_URL}/api/cache/stats", headers=ctrl_headers).json()
         lats_on, hdrs_on = _bench_reads(client, key_cached, 100)
-        stats_after = client.get(f"{CTRL_URL}/api/cache/stats").json()
+        stats_after = client.get(f"{CTRL_URL}/api/cache/stats", headers=ctrl_headers).json()
 
         avg_on = statistics.mean(lats_on)
         p50_on = statistics.median(lats_on)
@@ -87,7 +95,7 @@ def main() -> None:
         assert avg_on < avg_off, f"Expected lower latency when cached ({avg_on:.2f}ms vs {avg_off:.2f}ms)"
 
         # Verify checker recorded cached=true separately
-        report = client.get(f"{CTRL_URL}/api/checker/report").json()
+        report = client.get(f"{CTRL_URL}/api/checker/report", headers=ctrl_headers).json()
         print(f"Checker report: uncached_gets={report['uncached_gets']}, cached_gets={report['cached_gets']}, stale_reads={report['stale_reads']}")
         assert report["cached_gets"] >= 95
         assert report["stale_reads"] == 0
@@ -101,15 +109,15 @@ def main() -> None:
         print("PUT invalidation verified (X-Cache: MISS, fresh value).")
 
         # 4. Kill Redis via chaos kill_cache -> zero errors & bypass counted
-        before_bypass = client.get(f"{CTRL_URL}/api/cache/stats").json()["bypass"]
-        r_kill = client.post(f"{CTRL_URL}/api/chaos/kill_cache", json={"duration_s": 4})
+        before_bypass = client.get(f"{CTRL_URL}/api/cache/stats", headers=ctrl_headers).json()["bypass"]
+        r_kill = client.post(f"{CTRL_URL}/api/chaos/kill_cache", json={"duration_s": 4}, headers=ctrl_headers)
         assert r_kill.status_code == 200, r_kill.text
         time.sleep(0.5)
 
         lats_bypass, hdrs_bypass = _bench_reads(client, key_cached, 10)
         assert all(h == "BYPASS" for h in hdrs_bypass), set(hdrs_bypass)
         assert client.put(f"{GATEWAY_URL}/kv/{key_cached}", json={"value": "val_while_down"}).status_code == 200
-        after_bypass = client.get(f"{CTRL_URL}/api/cache/stats").json()["bypass"]
+        after_bypass = client.get(f"{CTRL_URL}/api/cache/stats", headers=ctrl_headers).json()["bypass"]
         print(f"Redis down: 10 GETs + 1 PUT succeeded with 0 errors (bypass delta={after_bypass - before_bypass}, avg={statistics.mean(lats_bypass):.2f}ms)")
         assert after_bypass - before_bypass >= 10
 

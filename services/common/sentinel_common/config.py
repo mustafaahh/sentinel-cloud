@@ -146,3 +146,15 @@ def get_sla_config(config_path: str | Path | None = None) -> dict[str, float]:
         "window_s": int(sla.get("window_s", 600)),
         "penalty_per_violation_minute": float(sla.get("penalty_per_violation_minute", 10)),
     }
+
+
+def get_security_config(config_path: str | Path | None = None) -> dict[str, Any]:
+    """Return control-plane security settings (enabled, token_minutes) from config.yaml."""
+    cfg = load_config(config_path)
+    security = cfg.get("security")
+    if not isinstance(security, dict):
+        return {"enabled": True, "token_minutes": 60}
+    return {
+        "enabled": bool(security.get("enabled", True)),
+        "token_minutes": int(security.get("token_minutes", 60)),
+    }

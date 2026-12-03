@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 import subprocess
 import sys
 import time
@@ -21,10 +22,17 @@ from urllib.parse import quote
 
 import httpx
 
+_repo_root = str(Path(__file__).resolve().parent.parent)
+if _repo_root not in sys.path:
+    sys.path.insert(0, _repo_root)
+
+from tools.auth import get_auth_headers  # noqa: E402
+
 GATEWAY = "http://localhost:8080"
 CONTROLLER = "http://localhost:9000"
 NODES = ["storage-1", "storage-2", "storage-3"]
 KEY_PREFIX = "cap_"
+_AUTH_HEADERS: dict[str, str] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -42,12 +50,12 @@ def gw_get(key: str, client: httpx.Client) -> dict:
 
 
 def controller_post(path: str, body: dict, client: httpx.Client) -> dict:
-    resp = client.post(f"{CONTROLLER}{path}", json=body)
+    resp = client.post(f"{CONTROLLER}{path}", json=body, headers=_AUTH_HEADERS)
     return resp.json()
 
 
 def controller_get(path: str, client: httpx.Client) -> dict:
-    resp = client.get(f"{CONTROLLER}{path}")
+    resp = client.get(f"{CONTROLLER}{path}", headers=_AUTH_HEADERS)
     return resp.json()
 
 
@@ -140,6 +148,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="CAP theorem partition demo (P17)")
     parser.add_argument("--wait", type=int, default=20, help="Seconds to wait for anti-entropy after heal")
     args = parser.parse_args()
+    _AUTH_HEADERS.update(get_auth_headers(CONTROLLER, role="admin"))
 
     with httpx.Client(timeout=5.0) as client:
         # -------------------------------------------------------------------

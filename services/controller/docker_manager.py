@@ -166,6 +166,15 @@ def start_storage(
         resolved_net,
     )
 
+    storage_env = {
+        "NODE_NAME": name,
+        "ZONE": zone,
+        "DATA_DIR": data_dir,
+        "STORAGE_NODES": resolved_nodes,
+    }
+    if os.environ.get("JWT_SECRET", "").strip():
+        storage_env["JWT_SECRET"] = os.environ["JWT_SECRET"].strip()
+
     client.containers.run(
         image=resolved_img,
         name=name,
@@ -173,12 +182,7 @@ def start_storage(
         detach=True,
         network=resolved_net,
         mem_limit="128m",
-        environment={
-            "NODE_NAME": name,
-            "ZONE": zone,
-            "DATA_DIR": data_dir,
-            "STORAGE_NODES": resolved_nodes,
-        },
+        environment=storage_env,
         labels={
             "sentinel.managed": "true",
             "sentinel.role": "storage",

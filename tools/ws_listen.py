@@ -10,10 +10,17 @@ import argparse
 import base64
 import json
 import os
+from pathlib import Path
 import socket
 import sys
 import time
 import urllib.parse
+
+_repo_root = str(Path(__file__).resolve().parent.parent)
+if _repo_root not in sys.path:
+    sys.path.insert(0, _repo_root)
+
+from tools.auth import get_token  # noqa: E402
 
 
 def format_and_print_message(raw_text: str):
@@ -149,13 +156,43 @@ def listen_standard_socket(url: str):
         sock.close()
 
 
+def _ensure_ws_token(url: str, token: str | None = None, username: str | None = None, password: str | None = None) -> str:
+    parsed = urllib.parse.urlparse(url)
+    query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+    if "token" in query and query["token"][0]:
+        return url
+    resolved_token = token
+    if not resolved_token:
+        scheme = "https" if parsed.scheme == "wss" else "http"
+        netloc = parsed.netloc or "localhost:9000"
+        ctrl_url = f"{scheme}://{netloc}"
+        resolved_token = get_token(
+            controller_url=ctrl_url,
+            username=username,
+            password=password,
+            role="viewer",
+        )
+    query["token"] = [resolved_token]
+    new_query = urllib.parse.urlencode(query, doseq=True)
+    return urllib.parse.urlunparse(parsed._replace(query=new_query))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Sentinel Live WebSocket Listener")
     parser.add_argument("--url", default="ws://localhost:9000/ws", help="WebSocket URL")
+    parser.add_argument("--token", default=None, help="Optional pre-fetched JWT token")
+    parser.add_argument("--username", default=None, help="Controller login username")
+    parser.add_argument("--password", default=None, help="Controller login password")
     args = parser.parse_args()
 
     try:
-        listen_standard_socket(args.url)
+        ws_url = _ensure_ws_token(
+            args.url,
+            token=args.token,
+            username=args.username,
+            password=args.password,
+        )
+        listen_standard_socket(ws_url)
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr, flush=True)
         sys.exit(1)

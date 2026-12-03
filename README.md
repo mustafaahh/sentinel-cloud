@@ -43,3 +43,15 @@ All services communicate over the private Docker network `sentinel-net`. The `ap
    ```bash
    docker compose down
    ```
+
+## Control-Plane Authentication (Demo Only)
+
+The controller protects endpoints with JWT Bearer tokens (`POST /api/auth/login`) and records all non-GET requests to `/data/audit.log` (`GET /api/audit`, admin only). Set the `JWT_SECRET` environment variable in production (when unset, the controller logs a warning and falls back to a development default).
+
+> **Warning — Demo Credentials Only:** The accounts in `config/users.yaml` (stored as PBKDF2-SHA256 hashes) are for local demonstration and testing only. Replace them and set a strong `JWT_SECRET` before any non-local deployment.
+
+| Username | Password | Role | Access |
+|---|---|---|---|
+| `viewer` | `viewer123` | `viewer` | All `GET` endpoints (except `/api/audit`) and WebSocket `/ws?token=...` |
+| `operator` | `operator123` | `operator` | Viewer access + chaos actions (`POST /api/chaos/*`), node kill, scale/operational actions |
+| `admin` | `admin123` | `admin` | Operator access + configuration changes (`POST /api/config/*`), app management, audit log (`GET /api/audit`) |

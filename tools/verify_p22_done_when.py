@@ -1,6 +1,14 @@
 import hashlib
+from pathlib import Path
+import sys
 import time
 import httpx
+
+_repo_root = str(Path(__file__).resolve().parent.parent)
+if _repo_root not in sys.path:
+    sys.path.insert(0, _repo_root)
+
+from tools.auth import get_auth_headers  # noqa: E402
 
 BASE = "http://localhost:9000"
 
@@ -16,7 +24,8 @@ def wait_for(desc, fn, timeout_s=45.0, interval_s=1.0):
 
 
 def main():
-    with httpx.Client(timeout=30.0) as client:
+    auth_headers = get_auth_headers(BASE, role="operator")
+    with httpx.Client(timeout=30.0, headers=auth_headers) as client:
         # 0. Wait for all 6 chunk servers alive
         cl, _ = wait_for(
             "6 alive chunk servers",

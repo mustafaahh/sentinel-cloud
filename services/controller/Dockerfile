@@ -8,6 +8,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY services/common/sentinel_common ./sentinel_common
 COPY services/controller .
 COPY config.yaml ./config.yaml
+COPY config ./config
 
 EXPOSE 9000
 

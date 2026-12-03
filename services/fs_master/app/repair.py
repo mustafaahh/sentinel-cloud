@@ -12,6 +12,7 @@ import httpx
 
 from .cluster import refresh_servers_locked
 from .store import FSMasterStore
+from sentinel_common.service_auth import get_service_auth_headers
 
 logger = logging.getLogger("fs_master.repair")
 
@@ -141,7 +142,11 @@ class ChunkRepairManager:
             "data": data,
         }
         try:
-            await http_client.post(f"{self.controller_url}/api/events/ingest", json=payload)
+            await http_client.post(
+                f"{self.controller_url}/api/events/ingest",
+                json=payload,
+                headers=get_service_auth_headers("fs-master"),
+            )
         except Exception as exc:
             logger.debug("Failed to emit %s event to controller: %s", event_type, exc)
 

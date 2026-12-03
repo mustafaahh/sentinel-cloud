@@ -24,6 +24,7 @@ if _container_dir not in sys.path:
     sys.path.insert(0, _container_dir)
 
 from sentinel_common.config import get_cache_config  # noqa: E402
+from sentinel_common.service_auth import get_service_auth_headers  # noqa: E402
 
 logger = logging.getLogger("cache")
 
@@ -99,7 +100,10 @@ async def poll_cache_config_loop() -> None:
     async with httpx.AsyncClient(timeout=2.0) as client:
         while True:
             try:
-                resp = await client.get(url)
+                resp = await client.get(
+                    url,
+                    headers=get_service_auth_headers(os.environ.get("NODE_NAME", "api")),
+                )
                 if resp.status_code == 200:
                     data = resp.json()
                     if data.get("overridden"):

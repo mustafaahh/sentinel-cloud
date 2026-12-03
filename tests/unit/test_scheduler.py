@@ -17,10 +17,11 @@ import urllib.request
 
 import pytest
 
-# Ensure services/controller and services/controller/app are on sys.path
-controller_dir = Path(__file__).resolve().parent.parent.parent / "services" / "controller"
+# Ensure repo root, services/controller, and services/controller/app are on sys.path
+repo_root = Path(__file__).resolve().parent.parent.parent
+controller_dir = repo_root / "services" / "controller"
 app_dir = controller_dir / "app"
-for d in (str(controller_dir), str(app_dir)):
+for d in (str(repo_root), str(controller_dir), str(app_dir)):
     if d not in sys.path:
         sys.path.insert(0, d)
 
@@ -221,7 +222,10 @@ def _is_controller_running(url: str = "http://localhost:9000/health") -> bool:
 
 @pytest.mark.skipif(not _is_controller_running(), reason="Controller not running on localhost:9000")
 def test_live_scheduler_sample_endpoint():
-    req = urllib.request.Request("http://localhost:9000/api/scheduler/sample")
+    from tools.auth import get_auth_headers
+
+    headers = get_auth_headers("http://localhost:9000", role="viewer")
+    req = urllib.request.Request("http://localhost:9000/api/scheduler/sample", headers=headers)
     with urllib.request.urlopen(req, timeout=5) as resp:
         assert resp.status == 200
         data = json.loads(resp.read().decode())
@@ -233,13 +237,16 @@ def test_live_scheduler_sample_endpoint():
 
 @pytest.mark.skipif(not _is_controller_running(), reason="Controller not running on localhost:9000")
 def test_live_scheduler_simulate_endpoint():
+    from tools.auth import get_auth_headers
+
+    headers = {"Content-Type": "application/json", **get_auth_headers("http://localhost:9000", role="operator")}
     metric_sets = []
     for algo in ("fifo", "fair_share", "bin_packing"):
         payload = json.dumps({"algorithm": algo}).encode()
         req = urllib.request.Request(
             "http://localhost:9000/api/scheduler/simulate",
             data=payload,
-            headers={"Content-Type": "application/json"},
+            headers=headers,
         )
         with urllib.request.urlopen(req, timeout=5) as resp:
             assert resp.status == 200

@@ -1,0 +1,11 @@
+# Demo users for Sentinel Cloud control plane (DEMO ONLY - replace before production)
+users:
+  viewer:
+    role: viewer
+    password_hash: "pbkdf2_sha256$200000$869432faad1a0a39490cb259dbb6c5f6$58a17390752ca4e920bb30fe67dd83fd60e9a16a12c0d2e31416ab70dc73bb43"
+  operator:
+    role: operator
+    password_hash: "pbkdf2_sha256$200000$26e0979e804aeaba28aadf87e6136864$bee2a3410cf094ebb8d9cfad8ef6e2001c49aeb5cbece83fdd4458764c3c1f8f"
+  admin:
+    role: admin
+    password_hash: "pbkdf2_sha256$200000$c1e41680a9f696b3ae785e7a40632de3$b3d061049fbd2e3185372dd9225ec95686a4e5c1407d5326578f9339debbf38d"

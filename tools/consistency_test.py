@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+from pathlib import Path
 import random
 import subprocess
 import sys
@@ -20,6 +21,12 @@ import time
 from typing import Any, Dict, List
 
 import httpx
+
+_repo_root = str(Path(__file__).resolve().parent.parent)
+if _repo_root not in sys.path:
+    sys.path.insert(0, _repo_root)
+
+from tools.auth import get_auth_headers  # noqa: E402
 
 
 def _run_docker_cmd(cmd: List[str]) -> bool:
@@ -169,7 +176,8 @@ class ConsistencyTestRunner:
             await asyncio.sleep(0.5)
 
     async def run(self) -> Dict[str, Any]:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        auth_headers = get_auth_headers(self.controller_url, role="admin")
+        async with httpx.AsyncClient(timeout=10.0, headers=auth_headers) as client:
             await self._setup_config(client)
 
             print(
@@ -253,7 +261,8 @@ async def run_test(mode: str, duration: float, workers: int, gateway: str, contr
             print("[FAIL] Relaxed Mode FAILED: Expected >0 stale reads during partition, got 0.")
         # Restore strong mode default
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            auth_headers = get_auth_headers(controller, role="admin")
+            async with httpx.AsyncClient(timeout=5.0, headers=auth_headers) as client:
                 await client.post(f"{controller.rstrip('/')}/api/config/storage", json={"mode": "strong"})
         except Exception:
             pass

@@ -13,7 +13,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 import docker
-from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -26,6 +26,17 @@ from metrics_collector import MetricsCollector
 from upstreams import write_upstreams_conf
 
 try:
+    from audit import audit_logger
+    from auth import (
+        AuthUser,
+        authenticate_websocket,
+        get_current_user,
+        get_jwt_secret,
+        login_user,
+        require_admin,
+        require_operator,
+        require_viewer,
+    )
     from cache_stats import aggregate_cache_stats, load_initial_cache_config
     from checker import checker
     from chunk_recovery import ChunkRecoveryManager
@@ -46,6 +57,17 @@ try:
     )
     from storage_recovery import StorageRecoveryManager
 except ImportError:
+    from app.audit import audit_logger  # type: ignore[no-redef]
+    from app.auth import (  # type: ignore[no-redef]
+        AuthUser,
+        authenticate_websocket,
+        get_current_user,
+        get_jwt_secret,
+        login_user,
+        require_admin,
+        require_operator,
+        require_viewer,
+    )
     from app.cache_stats import aggregate_cache_stats, load_initial_cache_config  # type: ignore[no-redef]
     from app.checker import checker  # type: ignore[no-redef]
     from app.chunk_recovery import ChunkRecoveryManager  # type: ignore[no-redef]
@@ -438,6 +460,7 @@ async def replace_node(failed_node_name: str):
                         "CONTROLLER_URL": os.getenv("CONTROLLER_URL", "http://controller:9000"),
                         "REDIS_HOST": os.getenv("REDIS_HOST", "redis"),
                         "REDIS_PORT": os.getenv("REDIS_PORT", "6379"),
+                        "JWT_SECRET": get_jwt_secret(warn=False),
                     },
                     labels={
                         "sentinel.managed": "true",
@@ -547,6 +570,7 @@ async def handle_scale_up(target_count: int):
                         "CONTROLLER_URL": os.getenv("CONTROLLER_URL", "http://controller:9000"),
                         "REDIS_HOST": os.getenv("REDIS_HOST", "redis"),
                         "REDIS_PORT": os.getenv("REDIS_PORT", "6379"),
+                        "JWT_SECRET": get_jwt_secret(warn=False),
                     },
                     labels={
                         "sentinel.managed": "true",
@@ -815,6 +839,7 @@ async def autoscaler_loop():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Controller starting up...")
+    get_jwt_secret(warn=True)
     discover_managed_nodes()
     sync_upstreams()
 
@@ -831,6 +856,35 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Sentinel Controller", lifespan=lifespan)
 
+
+@app.middleware("http")
+async def audit_middleware(request: Request, call_next):
+    if request.method.upper() == "GET":
+        return await call_next(request)
+    request.state.auth_user = "anonymous"
+    request.state.auth_role = "anonymous"
+    status_code = 500
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+        return response
+    finally:
+        forwarded = request.headers.get("x-forwarded-for", "")
+        client_ip = (
+            forwarded.split(",")[0].strip()
+            if forwarded
+            else (request.client.host if request.client else "unknown")
+        )
+        audit_logger.record(
+            user=getattr(request.state, "auth_user", "anonymous"),
+            role=getattr(request.state, "auth_role", "anonymous"),
+            ip=client_ip,
+            method=request.method.upper(),
+            path=request.url.path,
+            status=status_code,
+        )
+
+
 # Allow CORS from http://localhost:3000
 app.add_middleware(
     CORSMiddleware,
@@ -846,15 +900,36 @@ def health():
     return {"status": "ok"}
 
 
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+@app.post("/api/auth/login")
+def post_auth_login(body: LoginRequest, request: Request):
+    result = login_user(body.username, body.password)
+    request.state.auth_user = result["username"]
+    request.state.auth_role = result["role"]
+    return result
+
+
+@app.get("/api/audit")
+def get_audit_log(
+    limit: int = Query(default=100, ge=1, le=10000),
+    _user: AuthUser = Depends(require_admin),
+):
+    return audit_logger.read(limit=limit)
+
+
 @app.get("/api/nodes")
 @app.get("/nodes")
-def get_nodes():
+def get_nodes(_user: AuthUser = Depends(require_viewer)):
     return [node_to_dict(n) for n in nodes.values()]
 
 
 @app.get("/api/nodes/{name}")
 @app.get("/nodes/{name}")
-def get_node(name: str):
+def get_node(name: str, _user: AuthUser = Depends(require_viewer)):
     node = nodes.get(name)
     if not node:
         raise HTTPException(status_code=404, detail=f"Node {name} not found")
@@ -863,7 +938,10 @@ def get_node(name: str):
 
 @app.get("/api/events")
 @app.get("/events")
-def get_events(limit: int = Query(default=100, ge=1, le=1000)):
+def get_events(
+    limit: int = Query(default=100, ge=1, le=1000),
+    _user: AuthUser = Depends(require_viewer),
+):
     return event_bus.store.get_last(limit)[::-1]
 
 
@@ -879,7 +957,7 @@ class EventCreate(BaseModel):
 @app.post("/events")
 @app.post("/api/events/ingest")
 @app.post("/events/ingest")
-def post_event(evt: EventCreate):
+def post_event(evt: EventCreate, _user: AuthUser = Depends(require_operator)):
     event = add_event(
         event_type=evt.type,
         node=evt.node,
@@ -890,14 +968,26 @@ def post_event(evt: EventCreate):
     return event
 
 
+def _proxy_auth(request: Request) -> AuthUser:
+    user = get_current_user(request)
+    if request.method.upper() == "GET":
+        return require_viewer(user)
+    return require_operator(user)
+
+
 @app.api_route("/api/proxy/{target}/{subpath:path}", methods=["GET", "POST", "PUT", "DELETE"])
-async def proxy_to_node(target: str, subpath: str, request: Request):
+async def proxy_to_node(
+    target: str,
+    subpath: str,
+    request: Request,
+    _user: AuthUser = Depends(_proxy_auth),
+):
     """Convenience forwarder for tools/tests talking to internal containers."""
     import httpx as _httpx
     from fastapi import Response as _Response
     port = 7000 if target.startswith("storage") else 8000
     url = f"http://{target}:{port}/{subpath}"
-    headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "content-length")}
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "content-length", "authorization")}
     body = await request.body()
     params = dict(request.query_params)
     try:
@@ -914,7 +1004,7 @@ async def proxy_to_node(target: str, subpath: str, request: Request):
 
 @app.post("/api/nodes/{name}/kill")
 @app.post("/nodes/{name}/kill")
-def kill_node(name: str):
+def kill_node(name: str, _user: AuthUser = Depends(require_operator)):
     if not docker_client:
         raise HTTPException(status_code=500, detail="Docker client unavailable")
     try:
@@ -933,7 +1023,7 @@ def kill_node(name: str):
 
 @app.post("/api/chaos/{action}")
 @app.post("/chaos/{action}")
-async def post_chaos(action: str, request: Request):
+async def post_chaos(action: str, request: Request, _user: AuthUser = Depends(require_operator)):
     body = {}
     try:
         raw = await request.body()
@@ -946,19 +1036,22 @@ async def post_chaos(action: str, request: Request):
 
 @app.get("/api/chaos/active")
 @app.get("/chaos/active")
-def get_chaos_active():
+def get_chaos_active(_user: AuthUser = Depends(require_viewer)):
     return chaos_engine.get_active()
 
 
 @app.get("/api/metrics/summary")
 @app.get("/metrics/summary")
-def get_metrics_summary():
+def get_metrics_summary(_user: AuthUser = Depends(require_viewer)):
     return metrics_collector.get_summary()
 
 
 @app.get("/api/metrics/history")
 @app.get("/metrics/history")
-def get_metrics_history(seconds: int = Query(default=120, ge=1, le=600)):
+def get_metrics_history(
+    seconds: int = Query(default=120, ge=1, le=600),
+    _user: AuthUser = Depends(require_viewer),
+):
     return metrics_collector.get_history(seconds=seconds)
 
 
@@ -983,7 +1076,7 @@ class AutoscaleConfigBody(BaseModel):
 
 @app.get("/api/config/autoscale")
 @app.get("/config/autoscale")
-def get_autoscale_config():
+def get_autoscale_config(_user: AuthUser = Depends(require_viewer)):
     healthy_count = len([n for n in nodes.values() if n.role == "api" and n.state == "healthy"])
     return {
         **autoscaler.config.to_dict(),
@@ -994,7 +1087,10 @@ def get_autoscale_config():
 
 @app.post("/api/config/autoscale")
 @app.post("/config/autoscale")
-def update_autoscale_config(body: AutoscaleConfigBody):
+def update_autoscale_config(
+    body: AutoscaleConfigBody,
+    _user: AuthUser = Depends(require_admin),
+):
     try:
         data = body.model_dump(exclude_unset=True)
         if "min" in data and "min_replicas" not in data:
@@ -1022,7 +1118,7 @@ def update_autoscale_config(body: AutoscaleConfigBody):
 
 @app.get("/api/autoscale/forecast")
 @app.get("/autoscale/forecast")
-def get_autoscale_forecast():
+def get_autoscale_forecast(_user: AuthUser = Depends(require_viewer)):
     """Returns the last 60 seconds of actual and forecast values."""
     return autoscaler.predictor.get_history(limit=60)
 
@@ -1035,7 +1131,7 @@ class PlacementConfigRequest(BaseModel):
 
 @app.get("/api/config/placement")
 @app.get("/config/placement")
-def get_placement_config():
+def get_placement_config(_user: AuthUser = Depends(require_viewer)):
     return {
         "placement": get_placement_strategy(),
         "strategy": get_placement_strategy(),
@@ -1045,7 +1141,10 @@ def get_placement_config():
 
 @app.post("/api/config/placement")
 @app.post("/config/placement")
-def update_placement_config(req: PlacementConfigRequest):
+def update_placement_config(
+    req: PlacementConfigRequest,
+    _user: AuthUser = Depends(require_admin),
+):
     strat = req.strategy or req.placement
     if strat:
         set_placement_strategy(strat)
@@ -1114,7 +1213,7 @@ async def _apply_partition_to_nodes(groups: list, duration_s: float) -> None:
 
 @app.get("/api/partition")
 @app.get("/partition")
-def get_partition_state():
+def get_partition_state(_user: AuthUser = Depends(require_viewer)):
     return get_partition()
 
 
@@ -1151,13 +1250,16 @@ class StorageConfigBody(BaseModel):
 
 @app.get("/api/config/storage")
 @app.get("/config/storage")
-def get_storage_config():
+def get_storage_config(_user: AuthUser = Depends(require_viewer)):
     return dict(_storage_config)
 
 
 @app.post("/api/config/storage")
 @app.post("/config/storage")
-def update_storage_config(body: StorageConfigBody):
+def update_storage_config(
+    body: StorageConfigBody,
+    _user: AuthUser = Depends(require_admin),
+):
     data = body.model_dump(exclude_unset=True)
     for key in ("n", "w", "r", "mode"):
         if key in data:
@@ -1178,13 +1280,16 @@ class CacheConfigBody(BaseModel):
 
 @app.get("/api/config/cache")
 @app.get("/config/cache")
-def get_cache_config_endpoint():
+def get_cache_config_endpoint(_user: AuthUser = Depends(require_viewer)):
     return dict(_cache_config)
 
 
 @app.post("/api/config/cache")
 @app.post("/config/cache")
-def update_cache_config_endpoint(body: CacheConfigBody):
+def update_cache_config_endpoint(
+    body: CacheConfigBody,
+    _user: AuthUser = Depends(require_admin),
+):
     data = body.model_dump(exclude_unset=True)
     if "enabled" in data and data["enabled"] is not None:
         _cache_config["enabled"] = bool(data["enabled"])
@@ -1196,7 +1301,7 @@ def update_cache_config_endpoint(body: CacheConfigBody):
 
 @app.get("/api/cache/stats")
 @app.get("/cache/stats")
-async def get_controller_cache_stats():
+async def get_controller_cache_stats(_user: AuthUser = Depends(require_viewer)):
     api_names = [
         n.name
         for n in nodes.values()
@@ -1210,19 +1315,19 @@ async def get_controller_cache_stats():
 # ---------------------------------------------------------------------------
 @app.get("/api/sla")
 @app.get("/sla")
-def get_sla_status():
+def get_sla_status(_user: AuthUser = Depends(require_viewer)):
     return sla_engine.get_status()
 
 
 @app.get("/api/sla/report")
 @app.get("/sla/report")
-def get_sla_report():
+def get_sla_report(_user: AuthUser = Depends(require_viewer)):
     return sla_engine.get_report()
 
 
 @app.get("/api/sla/report.md")
 @app.get("/sla/report.md")
-def get_sla_report_md():
+def get_sla_report_md(_user: AuthUser = Depends(require_viewer)):
     return Response(
         content=sla_engine.get_report_markdown(),
         media_type="text/markdown; charset=utf-8",
@@ -1237,7 +1342,7 @@ class SimulateRequest(BaseModel):
 
 @app.get("/api/scheduler/sample")
 @app.get("/scheduler/sample")
-def get_scheduler_sample():
+def get_scheduler_sample(_user: AuthUser = Depends(require_viewer)):
     """Returns a readymade workload of 20 jobs from 3 tenants."""
     return {
         "jobs": SAMPLE_JOBS,
@@ -1247,7 +1352,10 @@ def get_scheduler_sample():
 
 @app.post("/api/scheduler/simulate")
 @app.post("/scheduler/simulate")
-def post_scheduler_simulate(req: SimulateRequest):
+def post_scheduler_simulate(
+    req: SimulateRequest,
+    _user: AuthUser = Depends(require_operator),
+):
     """Simulates job scheduling using the specified algorithm (fifo, fair_share, bin_packing)."""
     algo_name = req.algorithm.lower().replace("-", "_").strip()
     algo_map = {
@@ -1302,7 +1410,10 @@ class CheckerRecordBody(BaseModel):
 
 @app.post("/api/checker/record")
 @app.post("/checker/record")
-async def post_checker_record(body: CheckerRecordBody):
+async def post_checker_record(
+    body: CheckerRecordBody,
+    _user: AuthUser = Depends(require_operator),
+):
     await checker.record(
         op=body.op,
         key=body.key,
@@ -1319,26 +1430,29 @@ async def post_checker_record(body: CheckerRecordBody):
 
 @app.get("/api/checker/report")
 @app.get("/checker/report")
-async def get_checker_report():
+async def get_checker_report(_user: AuthUser = Depends(require_viewer)):
     storage_records = await fetch_all_storage_records()
     return checker.analyze(storage_records)
 
 
 @app.post("/api/checker/reset")
 @app.post("/checker/reset")
-async def post_checker_reset():
+async def post_checker_reset(_user: AuthUser = Depends(require_operator)):
     return await checker.reset()
 
 
 @app.get("/api/storage/overview")
 @app.get("/storage/overview")
-async def get_storage_overview():
+async def get_storage_overview(_user: AuthUser = Depends(require_viewer)):
     return await fetch_storage_overview()
 
 
 @app.get("/api/storage/key/{key}")
 @app.get("/storage/key/{key}")
-async def get_storage_key_details(key: str):
+async def get_storage_key_details(
+    key: str,
+    _user: AuthUser = Depends(require_viewer),
+):
     return await fetch_storage_key(key)
 
 
@@ -1349,7 +1463,10 @@ class StorageTestWriteBody(BaseModel):
 
 @app.post("/api/storage/test-write")
 @app.post("/storage/test-write")
-async def post_storage_test_write(body: StorageTestWriteBody):
+async def post_storage_test_write(
+    body: StorageTestWriteBody,
+    _user: AuthUser = Depends(require_operator),
+):
     api_names = [
         n.name for n in nodes.values() if n.name.startswith("api-") and n.state == "healthy"
     ] or ["api-1", "api-2", "api-3"]
@@ -1363,7 +1480,7 @@ async def post_storage_test_write(body: StorageTestWriteBody):
 # Sentinel FS Proxy Endpoints (P22)
 # ---------------------------------------------------------------------------
 @app.get("/api/fs/cluster")
-async def get_fs_cluster():
+async def get_fs_cluster(_user: AuthUser = Depends(require_viewer)):
     try:
         return await fetch_fs_cluster()
     except Exception as exc:
@@ -1371,7 +1488,7 @@ async def get_fs_cluster():
 
 
 @app.get("/api/fs/files")
-async def get_fs_files():
+async def get_fs_files(_user: AuthUser = Depends(require_viewer)):
     try:
         return await fetch_fs_files()
     except Exception as exc:
@@ -1379,7 +1496,11 @@ async def get_fs_files():
 
 
 @app.post("/api/fs/upload")
-async def post_fs_upload(request: Request, name: Optional[str] = Query(default=None)):
+async def post_fs_upload(
+    request: Request,
+    name: Optional[str] = Query(default=None),
+    _user: AuthUser = Depends(require_operator),
+):
     content_type = request.headers.get("content-type", "")
     raw_body = await request.body()
     try:
@@ -1401,7 +1522,7 @@ async def post_fs_upload(request: Request, name: Optional[str] = Query(default=N
 
 
 @app.get("/api/fs/download/{name:path}")
-async def get_fs_download(name: str):
+async def get_fs_download(name: str, _user: AuthUser = Depends(require_viewer)):
     try:
         data, sha256 = await download_fs_file(name)
         return Response(
@@ -1419,7 +1540,14 @@ async def get_fs_download(name: str):
 
 
 @app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket):
+async def websocket_endpoint(
+    websocket: WebSocket,
+    token: Optional[str] = Query(default=None),
+):
+    user = authenticate_websocket(websocket, token)
+    if user is None:
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
     q = event_bus.subscribe()
     try:

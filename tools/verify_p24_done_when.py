@@ -12,6 +12,7 @@ from pathlib import Path
 import httpx
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "services" / "common"))
 sys.path.insert(0, str(ROOT / "tools"))
 
@@ -19,6 +20,7 @@ import make_log  # noqa: E402
 import make_text  # noqa: E402
 from sentinel_common.batch_jobs import output_part_name  # noqa: E402
 from sentinel_common.fsclient import FSClient  # noqa: E402
+from tools.auth import get_auth_headers  # noqa: E402
 
 BATCH_URL = "http://localhost:7300"
 FS_URL = "http://localhost:7100"
@@ -39,10 +41,14 @@ def _wait_workers(client: httpx.Client, expected_alive: int, timeout_s: float = 
     raise AssertionError(f"Timed out waiting for alive_count={expected_alive}: {w}")
 
 
-def _wait_controller_workers_healthy(client: httpx.Client, timeout_s: float = 25.0) -> None:
+def _wait_controller_workers_healthy(
+    client: httpx.Client,
+    ctrl_headers: dict[str, str],
+    timeout_s: float = 25.0,
+) -> None:
     t0 = time.time()
     while time.time() - t0 < timeout_s:
-        nodes = client.get(f"{CTRL_URL}/api/nodes").json()
+        nodes = client.get(f"{CTRL_URL}/api/nodes", headers=ctrl_headers).json()
         workers = [n for n in nodes if n.get("role") == "worker"]
         if len(workers) == 4 and all(n.get("state") == "healthy" for n in workers):
             return
@@ -56,6 +62,7 @@ def _submit_and_wait(
     input_name: str,
     reducers: int = 2,
     kill_mid_node: str | None = None,
+    ctrl_headers: dict[str, str] | None = None,
     timeout_s: float = 120.0,
 ) -> tuple[dict, float]:
     t0 = time.time()
@@ -70,7 +77,11 @@ def _submit_and_wait(
     while time.time() - t0 < timeout_s:
         detail = client.get(f"{BATCH_URL}/jobs/{job_id}").json()
         if kill_mid_node and not killed and detail["map_completed"] >= max(2, detail["map_total"] // 3):
-            kr = client.post(f"{CTRL_URL}/api/chaos/kill_worker", json={"node": kill_mid_node})
+            kr = client.post(
+                f"{CTRL_URL}/api/chaos/kill_worker",
+                json={"node": kill_mid_node},
+                headers=ctrl_headers or {},
+            )
             assert kr.status_code == 200, kr.text
             killed = True
             print(f"  Triggered chaos kill_worker on {kill_mid_node} at map_completed={detail['map_completed']}/{detail['map_total']}")
@@ -100,6 +111,7 @@ def _verify_wordcount_parts(
 
 
 def main() -> None:
+    ctrl_headers = get_auth_headers(CTRL_URL, role="operator")
     fs = FSClient(master_url=FS_URL, timeout_s=30.0)
     with tempfile.TemporaryDirectory() as tmpdir, httpx.Client(timeout=30.0) as client:
         tmp = Path(tmpdir)
@@ -112,7 +124,7 @@ def main() -> None:
         created_parts: list[str] = []
         try:
             _wait_workers(client, 4)
-            _wait_controller_workers_healthy(client)
+            _wait_controller_workers_healthy(client, ctrl_headers)
 
             # 1. 1-worker run
             _docker("stop", "worker-2", "worker-3", "worker-4")
@@ -133,7 +145,7 @@ def main() -> None:
             # 3. 4-worker run + exact count & timeline verification
             _docker("start", "worker-3", "worker-4")
             _wait_workers(client, 4)
-            _wait_controller_workers_healthy(client)
+            _wait_controller_workers_healthy(client, ctrl_headers)
             j4, t4 = _submit_and_wait(client, "wordcount", wc_remote, reducers=2)
             _verify_wordcount_parts(client, fs, j4["job_id"], 2, wc_meta["counts"])
             created_parts.extend(j4["parts"])
@@ -146,7 +158,12 @@ def main() -> None:
 
             # 4. Kill worker-2 in the middle of the 20 MB wordcount job
             jk, tk = _submit_and_wait(
-                client, "wordcount", wc_remote, reducers=2, kill_mid_node="worker-2"
+                client,
+                "wordcount",
+                wc_remote,
+                reducers=2,
+                kill_mid_node="worker-2",
+                ctrl_headers=ctrl_headers,
             )
             _verify_wordcount_parts(client, fs, jk["job_id"], 2, wc_meta["counts"])
             created_parts.extend(jk["parts"])
@@ -154,7 +171,7 @@ def main() -> None:
 
             _docker("start", "worker-2")
             _wait_workers(client, 4)
-            _wait_controller_workers_healthy(client)
+            _wait_controller_workers_healthy(client, ctrl_headers)
 
             # 5. Live invertedindex (3 chunks) and loganalysis (3 chunks via make_log.py)
             inv_lines = [f"alpha {'sentinel' if i % 10 == 0 else 'cloud'} linepad_{i:05d}_long_token_padding_xyz" for i in range(1, 16001)]
@@ -183,7 +200,7 @@ def main() -> None:
                 fs.delete_file(log_remote)
 
             # Verify controller ingested batch job/task events
-            evts = client.get(f"{CTRL_URL}/events?limit=500").json()
+            evts = client.get(f"{CTRL_URL}/events?limit=500", headers=ctrl_headers).json()
             evt_types = {e["type"] for e in evts}
             assert {"job_started", "task_started", "task_completed", "job_reduce_started", "job_completed", "worker_dead", "task_retried"}.issubset(evt_types), evt_types
             print("Controller events verified:", sorted(evt_types & {"job_started", "task_started", "task_completed", "job_reduce_started", "job_completed", "worker_dead", "task_retried", "chaos_started"}))

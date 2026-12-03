@@ -92,6 +92,13 @@ Controller (port 9000):
 - GET /api/sla -> rolling-window SLO status (availability, p95, p99 with current, target, budget_remaining_pct, burn_rate, status), violation_minutes, and penalty
 - GET /api/sla/report -> JSON SLA report with uptime, incidents (from events), avg_mttd_s, avg_mttr_s, budget_used, and penalty
 - GET /api/sla/report.md -> Markdown-formatted SLA report
+- POST /api/auth/login body: {username, password} -> JWT access token with username and role (public)
+- GET /api/audit?limit=100 -> recent non-GET controller audit log entries from /data/audit.log (admin only)
+- Control-plane roles (JWT via Authorization: Bearer or WebSocket /ws?token=):
+  - public: GET /health, POST /api/auth/login, public status endpoint
+  - viewer: every GET endpoint (except /api/audit) and WebSocket /ws
+  - operator: viewer permissions + POST /api/chaos/*, POST /api/nodes/{name}/kill, scale actions, POST /api/events*, POST /api/checker/*, POST /api/storage/test-write, POST /api/scheduler/simulate, POST /api/fs/upload
+  - admin: operator permissions + POST /api/config/*, app management, GET /api/audit
 Storage node (port 7000):
 - GET /health -> status, node
 - GET /store -> list keys with versions; supports ?after_key= and ?limit=

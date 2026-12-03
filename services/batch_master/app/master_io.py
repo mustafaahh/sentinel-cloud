@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from .models import InputFileNotFoundError, output_part_name
 from .tracker import BatchTracker
+from sentinel_common.service_auth import get_service_auth_headers
 
 
 class _JsonLogFormatter(logging.Formatter):
@@ -209,7 +210,11 @@ async def post_events(
         return
     for evt in events:
         try:
-            await ctrl_client.post(f"{controller_url}/api/events/ingest", json=evt)
+            await ctrl_client.post(
+                f"{controller_url}/api/events/ingest",
+                json=evt,
+                headers=get_service_auth_headers("batch-master"),
+            )
         except Exception as exc:
             logger.debug("Event ingest failed: %s", exc)
 
