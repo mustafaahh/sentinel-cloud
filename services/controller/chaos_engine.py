@@ -28,6 +28,7 @@ SUPPORTED_ACTIONS = {
     "kill_api",
     "kill_storage",
     "kill_chunk",
+    "kill_worker",
     "corrupt_chunk",
     "delay",
     "drop",
@@ -159,6 +160,8 @@ class ChaosEngine:
             return await self._kill_node_by_role(body.get("node"), "storage", "storage", "kill_storage")
         elif action == "kill_chunk":
             return await self._kill_node_by_role(body.get("node"), "chunk", "chunk", "kill_chunk")
+        elif action == "kill_worker":
+            return await self._kill_node_by_role(body.get("node"), "worker", "worker", "kill_worker")
         elif action == "corrupt_chunk":
             return await self._apply_corrupt_chunk(body)
         elif action == "recover_all":

@@ -291,6 +291,7 @@ services:
       - fs-master
     environment:
       - FS_MASTER_URL=http://fs-master:7100
+      - CONTROLLER_URL=http://controller:9000
       - BATCH_PORT=7300
     networks:
       - sentinel_data

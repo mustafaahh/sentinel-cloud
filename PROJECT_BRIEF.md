@@ -61,7 +61,7 @@ API service (port 8000):
 Controller (port 9000): 
 - GET /api/nodes, GET /api/nodes/{name}, POST /api/nodes/{name}/kill 
 - GET /events?limit=100, POST /api/events/ingest, WebSocket /ws (pushes every event and node change) 
-- POST /api/chaos/{action} -> apply chaos action: kill_api, kill_storage, kill_chunk, corrupt_chunk, delay, drop, cpu_stress, spike, recover_all, partition_storage, heal_partition
+- POST /api/chaos/{action} -> apply chaos action: kill_api, kill_storage, kill_chunk, kill_worker, corrupt_chunk, delay, drop, cpu_stress, spike, recover_all, partition_storage, heal_partition
 - GET /api/chaos/active -> list active chaos faults with seconds remaining
 - GET /api/metrics/summary -> latest aggregated metrics summary (rps, error_rate, p50, p95, p99, cpu_percent, healthy_nodes)
 - GET /api/metrics/history?seconds=120 -> list of metrics summary points for the given past seconds (max 600)
@@ -118,7 +118,10 @@ Batch Master (port 7300):
 - POST /jobs body: {type, input, reducers} -> creates wordcount job with one map task per FS chunk
 - GET /jobs -> {jobs, count}
 - GET /jobs/{id} -> job state, locality metrics, and tasks (state, worker, start, end, locality, outputs)
+- GET /jobs/{id}/timeline -> job map, shuffle, and reduce phase Gantt timeline
+- GET /jobs/{id}/result -> merged top 50 rows and total_keys across FS result parts
 - GET /tasks/next?worker=NAME -> assigns next pending map task preferring worker's zone (locality_hit)
+- GET /tasks/{id}/status -> whether task attempt is currently active
 - POST /tasks/{id}/done body: {outputs} -> marks task completed and stores partition output metadata
 - POST /tasks/{id}/failed body: {error} -> marks task and job failed
 - POST /heartbeat body: {worker, zone, running_tasks} -> updates worker liveness (dead after 6s)

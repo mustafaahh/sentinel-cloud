@@ -16,4 +16,4 @@ ENV FS_MASTER_URL=http://fs-master:7100
 
 EXPOSE 7310
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "7310"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "7310", "--no-access-log"]

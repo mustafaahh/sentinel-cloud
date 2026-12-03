@@ -1,52 +1,66 @@
-"""Wordcount mapper, deterministic hash partitioning, and intermediate disk store (P23)."""
+"""Map/Reduce task execution and intermediate disk store for Batch Worker (P23/P24)."""
 
 from __future__ import annotations
 
-from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
-import re
 import sys
-from typing import Any
+import threading
+import time
+from typing import Any, Callable
 import uuid
-import zlib
+
+import httpx
 
 _common = str(Path(__file__).resolve().parent.parent.parent / "common")
 if _common not in sys.path:
     sys.path.insert(0, _common)
 
 from sentinel_common.fsclient import FSClient  # noqa: E402
+from sentinel_common.batch_jobs import (  # noqa: E402, F401
+    map_chunk_for_job,
+    output_part_name,
+    partition_for_key as partition_for_word,
+    reduce_partition_items,
+    split_into_partitions,
+    wordcount_map,
+)
 
-_WORD_RE = re.compile(r"[a-z0-9]+")
+
+class MissingMapOutputsError(Exception):
+    """Raised by a reducer when one or more map workers' intermediate outputs cannot be fetched."""
+
+    def __init__(
+        self,
+        missing_map_tasks: list[str],
+        unreachable_workers: list[str],
+        errors: list[str],
+    ) -> None:
+        self.missing_map_tasks = missing_map_tasks
+        self.unreachable_workers = unreachable_workers
+        self.errors = errors
+        super().__init__(
+            f"Missing intermediate outputs for map tasks {missing_map_tasks}: {errors[:3]}"
+        )
+
+
+class CancelledTaskError(Exception):
+    """Raised when a speculative attempt was cancelled before committing its result."""
 
 
 def _validate_segment(value: str, label: str = "segment") -> str:
     cleaned = value.strip()
-    if not cleaned or cleaned in (".", "..") or "/" in cleaned or "\\" in cleaned or "\x00" in cleaned:
+    if (
+        not cleaned
+        or cleaned in (".", "..")
+        or "/" in cleaned
+        or "\\" in cleaned
+        or "\x00" in cleaned
+    ):
         raise ValueError(f"Invalid {label}: '{value}'")
     return cleaned
-
-
-def wordcount_map(text: str) -> dict[str, int]:
-    """Lowercase and count words in ``text``."""
-    return dict(Counter(_WORD_RE.findall(text.lower())))
-
-
-def partition_for_word(word: str, reducers: int) -> int:
-    """Deterministic cross-process hash(word) mod R."""
-    if reducers < 1:
-        raise ValueError("reducers must be >= 1")
-    return zlib.crc32(word.encode("utf-8")) % reducers
-
-
-def split_into_partitions(counts: dict[str, int], reducers: int) -> list[dict[str, int]]:
-    """Split word counts into ``reducers`` partition dicts."""
-    buckets: list[dict[str, int]] = [{} for _ in range(reducers)]
-    for word, cnt in counts.items():
-        part = partition_for_word(word, reducers)
-        buckets[part][word] = buckets[part].get(word, 0) + int(cnt)
-    return buckets
 
 
 class IntermediateStore:
@@ -65,7 +79,7 @@ class IntermediateStore:
         return self.inter_dir / j / t / f"part_{part}.json"
 
     def write_partitions(
-        self, job_id: str, task_id: str, buckets: list[dict[str, int]]
+        self, job_id: str, task_id: str, buckets: list[dict[str, Any]]
     ) -> list[Path]:
         written: list[Path] = []
         for idx, counts in enumerate(buckets):
@@ -106,9 +120,6 @@ def execute_map_task(
 ) -> list[dict[str, Any]]:
     """Download chunk via fsclient, run map function, write R partitions, return output refs."""
     job_type = str(task.get("type", "wordcount")).lower()
-    if job_type != "wordcount":
-        raise ValueError(f"Unsupported map task type '{job_type}'")
-
     raw_bytes = fs_client.download_chunk(
         chunk_id=str(task["chunk_id"]),
         locations=list(task.get("locations", [])),
@@ -117,18 +128,166 @@ def execute_map_task(
         preferred_zone_servers=preferred_zone_servers,
     )
     text = raw_bytes.decode("utf-8", errors="replace")
-    counts = wordcount_map(text)
     reducers = int(task.get("reducers", 2))
-    buckets = split_into_partitions(counts, reducers)
+    buckets, map_meta = map_chunk_for_job(job_type, text, reducers)
     inter_store.write_partitions(str(task["job_id"]), str(task["task_id"]), buckets)
 
-    return [
-        {
+    outputs: list[dict[str, Any]] = []
+    for idx, bucket in enumerate(buckets):
+        entry: dict[str, Any] = {
             "partition": idx,
             "url": f"http://{node_name}:{worker_port}/inter/{task['job_id']}/{task['task_id']}/{idx}",
             "worker": node_name,
-            "unique_words": len(b),
-            "total_words": sum(b.values()),
+            "unique_keys": len(bucket),
+            "unique_words": len(bucket),
+            "total_words": sum(len(v) if isinstance(v, list) else int(v) for v in bucket.values()),
         }
-        for idx, b in enumerate(buckets)
-    ]
+        if "newline_count" in map_meta:
+            entry["newline_count"] = map_meta["newline_count"]
+        outputs.append(entry)
+    return outputs
+
+
+def _rewrite_or_upload_part(
+    fs_client: FSClient,
+    part_name: str,
+    raw_bytes: bytes,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    if is_cancelled is not None and is_cancelled():
+        raise CancelledTaskError(f"Task cancelled before uploading '{part_name}'")
+    try:
+        return fs_client.upload(part_name, raw_bytes)
+    except RuntimeError as exc:
+        if "(409)" not in str(exc):
+            raise
+        if is_cancelled is not None and is_cancelled():
+            raise CancelledTaskError(f"Task cancelled on conflict for '{part_name}'") from exc
+        fs_client.delete_file(part_name)
+        return fs_client.upload(part_name, raw_bytes)
+
+
+def execute_reduce_task(
+    task: dict[str, Any],
+    fs_client: FSClient,
+    node_name: str,
+    inter_transport: httpx.BaseTransport | None = None,
+    worker_urls: dict[str, str] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+    time_fn: Callable[[], float] = time.time,
+    inter_client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Fetch partition from every map worker, reduce, write job-<id>-part-<n> to Sentinel FS."""
+    job_id = str(task["job_id"])
+    job_type = str(task.get("type", "wordcount")).lower()
+    partition = int(task["partition"])
+    map_sources: list[dict[str, Any]] = list(task.get("map_sources", []))
+
+    shuffle_start = time_fn()
+    fetched_payloads: list[tuple[dict[str, Any], int]] = []
+    missing_map_tasks: list[str] = []
+    unreachable_workers: list[str] = []
+    errors: list[str] = []
+
+    def _fetch_one(client: httpx.Client, src: dict[str, Any]) -> tuple[str, str, tuple[dict[str, Any], int] | None, str | None]:
+        if is_cancelled is not None and is_cancelled():
+            raise CancelledTaskError("Task cancelled during shuffle")
+        map_task_id = str(src["map_task_id"])
+        src_worker = str(src.get("worker", ""))
+        url = str(src["url"])
+        if worker_urls and src_worker in worker_urls:
+            url = f"{worker_urls[src_worker].rstrip('/')}/inter/{job_id}/{map_task_id}/{partition}"
+        try:
+            resp = client.get(url)
+            if resp.status_code != 200:
+                return map_task_id, src_worker, None, f"{map_task_id}@{src_worker}:HTTP_{resp.status_code}"
+            data = resp.json()
+            return map_task_id, src_worker, (data.get("counts", {}), int(src.get("line_offset", 0))), None
+        except Exception as exc:
+            return map_task_id, src_worker, None, f"{map_task_id}@{src_worker}:{exc}"
+
+    if inter_transport is None and len(map_sources) > 1:
+        local = threading.local()
+        pool_clients: list[httpx.Client] = []
+        pool_lock = threading.Lock()
+
+        def _thread_fetch(src: dict[str, Any]):
+            cli = getattr(local, "client", None)
+            if cli is None:
+                cli = httpx.Client(timeout=httpx.Timeout(10.0, connect=2.0))
+                local.client = cli
+                with pool_lock:
+                    pool_clients.append(cli)
+            return _fetch_one(cli, src)
+
+        try:
+            with ThreadPoolExecutor(max_workers=min(4, len(map_sources))) as pool:
+                results = list(pool.map(_thread_fetch, map_sources))
+        finally:
+            for cli in pool_clients:
+                cli.close()
+    else:
+        own_client = inter_client is None
+        client = (
+            httpx.Client(
+                timeout=httpx.Timeout(10.0, connect=2.0),
+                **({"transport": inter_transport} if inter_transport is not None else {}),
+            )
+            if own_client
+            else inter_client
+        )
+        try:
+            results = [_fetch_one(client, src) for src in map_sources]
+        finally:
+            if own_client:
+                client.close()
+
+    for map_task_id, src_worker, item, err in results:
+        if item is not None:
+            fetched_payloads.append(item)
+        else:
+            missing_map_tasks.append(map_task_id)
+            if src_worker and src_worker not in unreachable_workers:
+                unreachable_workers.append(src_worker)
+            if err:
+                errors.append(err)
+
+    shuffle_end = time_fn()
+    if missing_map_tasks:
+        raise MissingMapOutputsError(
+            missing_map_tasks=missing_map_tasks,
+            unreachable_workers=unreachable_workers,
+            errors=errors,
+        )
+
+    reduce_start = time_fn()
+    merged = reduce_partition_items(job_type, fetched_payloads)
+    part_name = output_part_name(job_id, partition)
+    doc = {
+        "job_id": job_id,
+        "type": job_type,
+        "partition": partition,
+        "worker": node_name,
+        "results": merged,
+    }
+    raw_bytes = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+    fs_meta = _rewrite_or_upload_part(
+        fs_client, part_name, raw_bytes, is_cancelled=is_cancelled
+    )
+    reduce_end = time_fn()
+
+    return {
+        "outputs": [
+            {
+                "partition": partition,
+                "part_file": part_name,
+                "worker": node_name,
+                "unique_keys": len(merged),
+                "size_bytes": fs_meta.get("size_bytes", len(raw_bytes)),
+            }
+        ],
+        "shuffle_start_ts": shuffle_start,
+        "shuffle_end_ts": shuffle_end,
+        "reduce_start_ts": reduce_start,
+        "reduce_end_ts": reduce_end,
+    }

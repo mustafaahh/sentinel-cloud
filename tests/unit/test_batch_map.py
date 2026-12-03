@@ -60,7 +60,7 @@ _chunk_mods = _load_service_pkg(
 _bm_mods = _load_service_pkg(
     "batch_master_app",
     _root / "services" / "batch_master" / "app",
-    ["tracker"],
+    ["models", "serializers", "speculation", "faults", "dispatch", "job_ops", "tracker"],
 )
 _bw_mods = _load_service_pkg(
     "batch_worker_app",
@@ -73,8 +73,8 @@ ChunkDiskStore = _chunk_mods["chunk_store"].ChunkDiskStore
 store_and_forward = _chunk_mods["chunk_store"].store_and_forward
 
 BatchTracker = _bm_mods["tracker"].BatchTracker
-JobNotFoundError = _bm_mods["tracker"].JobNotFoundError
-TaskNotFoundError = _bm_mods["tracker"].TaskNotFoundError
+JobNotFoundError = _bm_mods["models"].JobNotFoundError
+TaskNotFoundError = _bm_mods["models"].TaskNotFoundError
 
 IntermediateStore = _bw_mods["mapper"].IntermediateStore
 execute_map_task = _bw_mods["mapper"].execute_map_task
@@ -168,7 +168,7 @@ class _FakeFSCluster:
 
 def test_batch_tracker_locality_preference_and_lifecycle():
     clock = FakeClock()
-    tracker = BatchTracker(heartbeat_timeout_s=6.0, time_fn=clock)
+    tracker = BatchTracker(heartbeat_timeout_s=6.0, enable_reduce=False, time_fn=clock)
 
     tracker.record_heartbeat("worker-1", "zone-a")
     tracker.record_heartbeat("worker-2", "zone-b")
@@ -230,7 +230,7 @@ def test_batch_tracker_locality_preference_and_lifecycle():
 
 
 def test_batch_tracker_failed_task_and_errors():
-    tracker = BatchTracker()
+    tracker = BatchTracker(max_retries=0)
     with pytest.raises(ValueError):
         tracker.create_job("sort", "a.txt", 2, {"chunks": []})
     with pytest.raises(JobNotFoundError):
@@ -271,7 +271,7 @@ def test_wordcount_mapper_and_end_to_end_make_text_with_fake_fs(tmp_path):
     file_meta = fs_client.upload("sample_1mb.txt", raw)
     assert file_meta["chunk_count"] == 4
 
-    tracker = BatchTracker()
+    tracker = BatchTracker(enable_reduce=False)
     job = tracker.create_job(
         "wordcount",
         "sample_1mb.txt",

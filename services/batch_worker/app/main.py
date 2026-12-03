@@ -1,14 +1,12 @@
-"""Sentinel Batch Worker – FastAPI service and map loop on port 7310 (P23)."""
+"""Sentinel Batch Worker – FastAPI service and map/reduce loop on port 7310 (P23/P24)."""
 
 from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-import json
-import logging
 import os
-import sys
 from pathlib import Path
+import sys
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
@@ -20,137 +18,10 @@ if _common not in sys.path:
 
 from sentinel_common.fsclient import FSClient  # noqa: E402
 
-from .mapper import IntermediateStore, execute_map_task
+from .mapper import IntermediateStore
+from .runner import configure_logging, logger, poll_and_run_once, send_worker_heartbeat_once
 
-
-class _JsonLogFormatter(logging.Formatter):
-    def format(self, record: logging.LogRecord) -> str:
-        return json.dumps(
-            {
-                "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S"),
-                "level": record.levelname,
-                "logger": record.name,
-                "message": record.getMessage(),
-            }
-        )
-
-
-def _configure_logging() -> None:
-    handler = logging.StreamHandler()
-    handler.setFormatter(_JsonLogFormatter())
-    root = logging.getLogger("batch_worker")
-    root.handlers = [handler]
-    root.setLevel(logging.INFO)
-    root.propagate = False
-
-
-_configure_logging()
-logger = logging.getLogger("batch_worker.main")
-
-
-async def send_worker_heartbeat_once(
-    client: httpx.AsyncClient,
-    master_url: str,
-    node_name: str,
-    zone: str,
-    running_tasks: int = 0,
-) -> bool:
-    """Send a single heartbeat from batch-worker to batch-master."""
-    payload = {
-        "worker": node_name,
-        "zone": zone,
-        "running_tasks": running_tasks,
-    }
-    try:
-        resp = await client.post(f"{master_url.rstrip('/')}/heartbeat", json=payload)
-        return resp.status_code == 200
-    except Exception as exc:
-        logger.debug("Worker heartbeat to %s failed: %s", master_url, exc)
-        return False
-
-
-async def _fetch_zone_servers(
-    client: httpx.AsyncClient,
-    fs_master_url: str,
-    zone: str,
-) -> set[str]:
-    try:
-        resp = await client.get(f"{fs_master_url.rstrip('/')}/cluster")
-        if resp.status_code == 200:
-            return {
-                s["server"]
-                for s in resp.json().get("servers", [])
-                if s.get("zone") == zone and s.get("state") == "alive"
-            }
-    except Exception:
-        pass
-    return set()
-
-
-async def poll_and_run_once(
-    master_client: httpx.AsyncClient,
-    master_url: str,
-    fs_client: FSClient,
-    inter_store: IntermediateStore,
-    node_name: str,
-    zone: str,
-    worker_port: int,
-    fs_master_url: str,
-    state_counters: dict[str, int] | None = None,
-) -> bool:
-    """Pull one task from batch-master, run map, and report done/failed. Returns True if a task ran."""
-    base = master_url.rstrip("/")
-    try:
-        resp = await master_client.get(
-            f"{base}/tasks/next", params={"worker": node_name, "zone": zone}
-        )
-        if resp.status_code != 200:
-            return False
-        task = resp.json().get("task")
-    except Exception as exc:
-        logger.debug("Failed to poll %s/tasks/next: %s", base, exc)
-        return False
-
-    if not task:
-        return False
-
-    task_id = task["task_id"]
-    if state_counters is not None:
-        state_counters["running_tasks"] = 1
-    try:
-        pref_servers = await _fetch_zone_servers(master_client, fs_master_url, zone)
-        outputs = await asyncio.to_thread(
-            execute_map_task,
-            task,
-            fs_client,
-            inter_store,
-            node_name,
-            worker_port,
-            pref_servers or None,
-        )
-        await master_client.post(
-            f"{base}/tasks/{task_id}/done", json={"outputs": outputs}
-        )
-        if state_counters is not None:
-            state_counters["completed_tasks"] += 1
-        logger.info(
-            "Completed %s (chunk=%s, locality_hit=%s)",
-            task_id,
-            task.get("chunk_id"),
-            task.get("locality_hit"),
-        )
-    except Exception as exc:
-        logger.warning("Task %s failed: %s", task_id, exc)
-        try:
-            await master_client.post(
-                f"{base}/tasks/{task_id}/failed", json={"error": str(exc)}
-            )
-        except Exception:
-            pass
-    finally:
-        if state_counters is not None:
-            state_counters["running_tasks"] = 0
-    return True
+configure_logging()
 
 
 def create_app(
@@ -163,6 +34,7 @@ def create_app(
     poll_interval_s: float | None = None,
     fs_transport: httpx.BaseTransport | None = None,
     master_transport: httpx.AsyncBaseTransport | None = None,
+    inter_transport: httpx.BaseTransport | None = None,
 ) -> FastAPI:
     """Create the Batch Worker FastAPI application."""
     resolved_node = node_name or os.environ.get("NODE_NAME", "worker-1")
@@ -182,9 +54,11 @@ def create_app(
     task_poll_interval = (
         poll_interval_s
         if poll_interval_s is not None
-        else float(os.environ.get("POLL_INTERVAL_S", "0.5"))
+        else float(os.environ.get("POLL_INTERVAL_S", "0.1"))
     )
     counters = {"running_tasks": 0, "completed_tasks": 0}
+    cancelled_attempts: set[str] = set()
+    zone_cache: dict[str, Any] = {}
 
     async def _heartbeat_loop(hb_client: httpx.AsyncClient) -> None:
         while True:
@@ -194,6 +68,7 @@ def create_app(
                 resolved_node,
                 resolved_zone,
                 running_tasks=counters["running_tasks"],
+                cancelled_attempts=cancelled_attempts,
             )
             await asyncio.sleep(hb_interval)
 
@@ -201,9 +76,9 @@ def create_app(
         active_store: IntermediateStore,
         master_client: httpx.AsyncClient,
         fs_client: FSClient,
+        inter_client: httpx.Client,
     ) -> None:
-        # Let initial heartbeat register before polling
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.1)
         while True:
             ran = await poll_and_run_once(
                 master_client=master_client,
@@ -215,6 +90,11 @@ def create_app(
                 worker_port=resolved_port,
                 fs_master_url=resolved_fs,
                 state_counters=counters,
+                cancelled_attempts=cancelled_attempts,
+                inter_transport=inter_transport,
+                master_transport=master_transport,
+                zone_cache=zone_cache,
+                inter_client=inter_client,
             )
             if not ran:
                 await asyncio.sleep(task_poll_interval)
@@ -228,11 +108,17 @@ def create_app(
         master_client = httpx.AsyncClient(**client_kwargs)
         hb_client = httpx.AsyncClient(**client_kwargs)
         fs_client = FSClient(master_url=resolved_fs, transport=fs_transport)
+        inter_kwargs: dict[str, Any] = {"timeout": httpx.Timeout(10.0, connect=2.0)}
+        if inter_transport is not None:
+            inter_kwargs["transport"] = inter_transport
+        inter_client = httpx.Client(**inter_kwargs)
 
         app_instance.state.inter_store = active_store
         logger.info("Batch Worker started (node=%s, zone=%s)", resolved_node, resolved_zone)
         hb_task = asyncio.create_task(_heartbeat_loop(hb_client))
-        work_task = asyncio.create_task(_work_loop(active_store, master_client, fs_client))
+        work_task = asyncio.create_task(
+            _work_loop(active_store, master_client, fs_client, inter_client)
+        )
         yield
         hb_task.cancel()
         work_task.cancel()
@@ -241,6 +127,8 @@ def create_app(
                 await t
             except asyncio.CancelledError:
                 pass
+        inter_client.close()
+        fs_client.close()
         await master_client.aclose()
         await hb_client.aclose()
 

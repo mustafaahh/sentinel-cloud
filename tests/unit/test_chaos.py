@@ -317,6 +317,45 @@ def test_kill_storage(tmp_path):
     asyncio.run(_run())
 
 
+def test_kill_worker(tmp_path):
+    async def _run():
+        log_file = tmp_path / "events.log"
+        bus = EventBus(log_path=str(log_file))
+        nodes = {
+            "api-1": DummyNode(name="api-1", role="api", zone="zone-a", state="healthy"),
+            "worker-1": DummyNode(name="worker-1", role="worker", zone="zone-a", state="healthy"),
+            "worker-2": DummyNode(name="worker-2", role="worker", zone="zone-b", state="healthy"),
+        }
+        docker_fake = FakeDockerClient(["api-1", "worker-1", "worker-2"])
+        engine = ChaosEngine(
+            node_getter=lambda: nodes,
+            event_bus=bus,
+            docker_client=docker_fake,
+        )
+
+        res1 = await engine.apply("kill_worker", {"node": "worker-2"})
+        assert res1 == {"status": "applied", "action": "kill_worker", "node": "worker-2"}
+        assert docker_fake.containers.get("worker-2").stopped is True
+        nodes["worker-2"].state = "failed"
+
+        res2 = await engine.apply("kill_worker", {})
+        assert res2["status"] == "applied"
+        assert res2["action"] == "kill_worker"
+        assert res2["node"] == "worker-1"
+        assert docker_fake.containers.get("worker-1").stopped is True
+
+        with pytest.raises(HTTPException) as exc:
+            await engine.apply("kill_worker", {"node": "api-1"})
+        assert exc.value.status_code == 422
+
+        nodes["worker-1"].state = "failed"
+        with pytest.raises(HTTPException) as exc2:
+            await engine.apply("kill_worker", {})
+        assert exc2.value.status_code == 422
+
+    asyncio.run(_run())
+
+
 def test_partition_storage_and_heal_actions(tmp_path):
     async def _run():
         storage_calls = []
