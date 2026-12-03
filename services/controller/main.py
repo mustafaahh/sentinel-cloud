@@ -37,6 +37,7 @@ try:
         parse_multipart_upload,
         upload_fs_file,
     )
+    from sla_engine import SLAEngine, load_sla_config
     from storage_lab import (
         execute_test_write,
         fetch_all_storage_records,
@@ -56,6 +57,7 @@ except ImportError:
         parse_multipart_upload,
         upload_fs_file,
     )
+    from app.sla_engine import SLAEngine, load_sla_config  # type: ignore[no-redef]
     from app.storage_lab import (  # type: ignore[no-redef]
         execute_test_write,
         fetch_all_storage_records,
@@ -148,8 +150,16 @@ chaos_engine = ChaosEngine(
     ),
 )
 
+_sla_config = load_sla_config()
 metrics_collector = MetricsCollector(
     node_getter=lambda: nodes,
+    buffer_size=max(600, int(_sla_config.window_s) + 60),
+)
+sla_engine = SLAEngine(
+    metrics_collector=metrics_collector,
+    event_adder=lambda **kw: add_event(**kw),
+    event_getter=lambda: event_bus.store.get_all(),
+    config=_sla_config,
 )
 
 
@@ -782,6 +792,7 @@ async def metrics_collector_loop():
     while True:
         try:
             await metrics_collector.scrape_tick()
+            sla_engine.evaluate()
         except asyncio.CancelledError:
             break
         except Exception as e:
@@ -1192,6 +1203,30 @@ async def get_controller_cache_stats():
         if n.role == "api" and n.state in ("healthy", "starting", "suspect")
     ]
     return await aggregate_cache_stats(api_names, _cache_config)
+
+
+# ---------------------------------------------------------------------------
+# SLA / SLO Engine & Reporting (P26)
+# ---------------------------------------------------------------------------
+@app.get("/api/sla")
+@app.get("/sla")
+def get_sla_status():
+    return sla_engine.get_status()
+
+
+@app.get("/api/sla/report")
+@app.get("/sla/report")
+def get_sla_report():
+    return sla_engine.get_report()
+
+
+@app.get("/api/sla/report.md")
+@app.get("/sla/report.md")
+def get_sla_report_md():
+    return Response(
+        content=sla_engine.get_report_markdown(),
+        media_type="text/markdown; charset=utf-8",
+    )
 
 
 class SimulateRequest(BaseModel):

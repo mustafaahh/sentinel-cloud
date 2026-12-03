@@ -89,6 +89,9 @@ Controller (port 9000):
 - GET /api/cache/stats -> aggregate cache stats and hit ratio across API nodes and Redis counters
 - GET /api/config/cache -> read cache configuration (enabled, ttl_s)
 - POST /api/config/cache -> update cache configuration (enabled, ttl_s) at runtime
+- GET /api/sla -> rolling-window SLO status (availability, p95, p99 with current, target, budget_remaining_pct, burn_rate, status), violation_minutes, and penalty
+- GET /api/sla/report -> JSON SLA report with uptime, incidents (from events), avg_mttd_s, avg_mttr_s, budget_used, and penalty
+- GET /api/sla/report.md -> Markdown-formatted SLA report
 Storage node (port 7000):
 - GET /health -> status, node
 - GET /store -> list keys with versions; supports ?after_key= and ?limit=
@@ -135,7 +138,7 @@ Batch Worker (port 7310):
 - GET /inter/{job}/{task}/{part} -> intermediate partitioned wordcount JSON from /data/inter
 
 ## 8. config.yaml (single source of settings) 
-cluster (api_replicas 3, min 2, max 8), health (interval_s 1, suspect_after 2, fail_after 3, timeout_s 0.8), autoscale (scale_up_cpu 75, scale_down_cpu 35, up_window_s 5, down_window_s 30, cooldown_s 20, mode reactive), storage (n 3, w 2, r 2, mode strong), cache (enabled true, ttl_s 10), sla (availability 99.9, p95_ms 250, p99_ms 500), tenants (gold, silver, bronze). Services read it through sentinel_common.config. No settings hardcoded in code. 
+cluster (api_replicas 3, min 2, max 8), health (interval_s 1, suspect_after 2, fail_after 3, timeout_s 0.8), autoscale (scale_up_cpu 75, scale_down_cpu 35, up_window_s 5, down_window_s 30, cooldown_s 20, mode reactive), storage (n 3, w 2, r 2, mode strong), cache (enabled true, ttl_s 10), sla (availability 99.9, p95_ms 250, p99_ms 500, window_s 600, penalty_per_violation_minute 10), tenants (gold, silver, bronze). Services read it through sentinel_common.config. No settings hardcoded in code. 
 
 ## 9. Coding rules 
 - Type hints, small files (under 300 lines), simple clear comments 

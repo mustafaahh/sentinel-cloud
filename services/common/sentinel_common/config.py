@@ -131,3 +131,18 @@ def get_cache_config(config_path: str | Path | None = None) -> dict[str, Any]:
         "enabled": bool(cache["enabled"]),
         "ttl_s": float(cache["ttl_s"]),
     }
+
+
+def get_sla_config(config_path: str | Path | None = None) -> dict[str, float]:
+    """Return SLA targets, rolling window, and penalty rate from config.yaml."""
+    cfg = load_config(config_path)
+    sla = cfg.get("sla")
+    if not isinstance(sla, dict):
+        raise KeyError("Missing 'sla' section in config.yaml")
+    return {
+        "availability": float(sla["availability"]),
+        "p95_ms": float(sla["p95_ms"]),
+        "p99_ms": float(sla["p99_ms"]),
+        "window_s": int(sla.get("window_s", 600)),
+        "penalty_per_violation_minute": float(sla.get("penalty_per_violation_minute", 10)),
+    }

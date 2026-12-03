@@ -40,6 +40,8 @@ sla:
   availability: 99.9
   p95_ms: 250
   p99_ms: 500
+  window_s: 600
+  penalty_per_violation_minute: 10
 
 tenants:
   - gold

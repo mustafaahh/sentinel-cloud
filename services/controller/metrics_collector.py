@@ -13,7 +13,7 @@ import logging
 import math
 import re
 import time
-from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("metrics_collector")
 
@@ -143,6 +143,7 @@ class MetricsCollector:
         self.node_getter = node_getter
         self.http_getter = http_getter or self._default_http_get
         self.history_buffer: Deque[Dict[str, Any]] = deque(maxlen=buffer_size)
+        self._bucket_history: Deque[Tuple[float, Dict[float, float]]] = deque(maxlen=buffer_size)
         self._last_samples: Dict[str, NodeMetricsSample] = {}
         self._lock = asyncio.Lock()
 
@@ -171,6 +172,7 @@ class MetricsCollector:
             if not healthy_nodes:
                 point = self._make_empty_point(now, 0)
                 self.history_buffer.append(point)
+                self._bucket_history.append((now, {}))
                 return point
 
             scrape_tasks = [self.http_getter(name) for name in healthy_nodes]
@@ -239,6 +241,9 @@ class MetricsCollector:
                 "time": datetime.now(timezone.utc).isoformat(),
                 "rps": rps,
                 "error_rate": err_rate,
+                "requests": round(delta_req, 2),
+                "errors": round(delta_err, 2),
+                "elapsed_s": round(elapsed, 4),
                 "p50": p50_ms,
                 "p95": p95_ms,
                 "p99": p99_ms,
@@ -252,6 +257,7 @@ class MetricsCollector:
                 "healthy_nodes": len(healthy_nodes),
             }
             self.history_buffer.append(point)
+            self._bucket_history.append((now, dict(delta_buckets)))
             return point
 
     def _make_empty_point(self, ts: float, healthy_count: int) -> Dict[str, Any]:
@@ -260,6 +266,9 @@ class MetricsCollector:
             "time": datetime.now(timezone.utc).isoformat(),
             "rps": 0.0,
             "error_rate": 0.0,
+            "requests": 0.0,
+            "errors": 0.0,
+            "elapsed_s": 1.0,
             "p50": 0.0,
             "p95": 0.0,
             "p99": 0.0,
@@ -283,7 +292,27 @@ class MetricsCollector:
         ])
         return self._make_empty_point(time.time(), healthy_count)
 
-    def get_history(self, seconds: int = 120) -> List[Dict[str, Any]]:
+    def get_history(self, seconds: int = 120, now: Optional[float] = None) -> List[Dict[str, Any]]:
         """Returns metric history points for the given past duration in seconds."""
-        cutoff = time.time() - max(1, seconds)
-        return [dict(p) for p in self.history_buffer if p.get("timestamp", 0) >= cutoff]
+        ref = time.time() if now is None else float(now)
+        cutoff = ref - max(1.0, float(seconds))
+        upper = ref + 0.01
+        return [
+            dict(p)
+            for p in self.history_buffer
+            if cutoff <= p.get("timestamp", 0.0) <= upper
+        ]
+
+    def get_window_buckets(
+        self, seconds: float, now: Optional[float] = None
+    ) -> Dict[float, float]:
+        """Aggregate latency histogram bucket deltas over the past `seconds`."""
+        ref = time.time() if now is None else float(now)
+        cutoff = ref - max(1.0, float(seconds))
+        upper = ref + 0.01
+        agg: Dict[float, float] = {}
+        for ts, buckets in self._bucket_history:
+            if cutoff < ts <= upper:
+                for le, count in buckets.items():
+                    agg[le] = agg.get(le, 0.0) + count
+        return agg
