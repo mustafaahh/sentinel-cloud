@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Launch Countdown — Sentinel Cloud</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main class="panel">
+    <p class="kicker">RELEASE LAUNCH</p>
+    <h1>Sentinel Cloud v2.1</h1>
+    <p class="lead">Zero-downtime rolling rollout across three availability zones.</p>
+    <div class="timer" aria-label="Countdown timer">
+      <div class="unit"><span id="days">03</span><small>Days</small></div>
+      <div class="unit"><span id="hours">12</span><small>Hours</small></div>
+      <div class="unit"><span id="mins">45</span><small>Minutes</small></div>
+      <div class="unit"><span id="secs">00</span><small>Seconds</small></div>
+    </div>
+  </main>
+  <script>
+    (function () {
+      var remaining = 3 * 86400 + 12 * 3600 + 45 * 60;
+      function pad(n) { return String(n).padStart(2, "0"); }
+      function render() {
+        var d = Math.floor(remaining / 86400);
+        var h = Math.floor((remaining % 86400) / 3600);
+        var m = Math.floor((remaining % 3600) / 60);
+        var s = remaining % 60;
+        document.getElementById("days").textContent = pad(d);
+        document.getElementById("hours").textContent = pad(h);
+        document.getElementById("mins").textContent = pad(m);
+        document.getElementById("secs").textContent = pad(s);
+        if (remaining > 0) remaining -= 1;
+      }
+      render();
+      setInterval(render, 1000);
+    })();
+  </script>
+</body>
+</html>

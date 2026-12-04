@@ -14,15 +14,15 @@ Everything runs with Docker on one machine (laptop) and can later run on 2-3 mac
 ## 3. Folder structure 
 sentinel/ 
 PROJECT_BRIEF.md, PROGRESS.md, README.md, config.yaml, docker-compose.yml 
-gateway/ (nginx.conf, generated/upstreams.conf) 
+gateway/ (nginx.conf, generated/upstreams.conf, generated/apps/) 
 services/ 
 common/sentinel_common/ (models, events, config, logging) 
 api/app/ (the demo web service, many copies) 
-controller/app/ (the manager) 
+controller/app/ (the manager, hosting.py) 
 storage/app/ (replicated key-value node, 3 copies) 
 fs_master/app/, fs_chunk/app/ (Sentinel FS) 
 batch_master/app/, batch_worker/app/ (MapReduce) 
-sites/ (sample websites for hosting) 
+sites/ (hello, portfolio, countdown sample websites for hosting) 
 dashboard/ (React app) 
 tools/ (loadgen, attack scripts, seed_check, chaos helpers) 
 tests/ (unit, integration, chaos) 
@@ -39,7 +39,8 @@ docs/
 - Redis: redis 6379. Prometheus: prometheus 9090. Dashboard: dashboard 3000 
 - Docker networks: sentinel_edge (gateway, api, controller, dashboard) and sentinel_data (api, controller, storage, fs, batch, redis) 
 - Zones: zone-a, zone-b, zone-c, assigned round robin to every node 
-- Every managed container has labels: sentinel.managed=true, sentinel.role=<api|storage|chunk|worker>, sentinel.zone=<zone> 
+- Every managed container has labels: sentinel.managed=true, sentinel.role=<api|storage|chunk|worker|app>, sentinel.zone=<zone> 
+- Hosted app containers: app-<name>-<i>, internal port 80, label sentinel.app=<name>, routed at http://<name>.localhost:8080 and http://localhost:8080/apps/<name>/ 
 
 ## 5. Node states 
 starting, healthy, suspect, failed, replacing, draining 
@@ -95,10 +96,16 @@ Controller (port 9000):
 - POST /api/auth/login body: {username, password} -> JWT access token with username and role (public; 5 failed logins per user+IP lock for 60s with HTTP 429)
 - GET /api/security/summary -> blocked counts by type (flood, bruteforce, oversize, injection, cross_tenant), last 20 blocked events, and active lockouts (viewer)
 - GET /api/audit?limit=100 -> recent non-GET controller audit log entries from /data/audit.log (admin only)
+- POST /api/apps -> deploy a hosted app (name regex ^[a-z][a-z0-9-]{2,20}$, replicas 1..6 default 3) from multipart static zip (<=10 MB, builds sentinel-app-<name> from nginx:alpine) or allowlisted image (hosting.allowed_images); starts spread replicas on edge network (64m), writes Gateway Nginx routing & reloads, returns public links (admin or operator)
+- GET /api/apps -> list deployed hosted apps with replica health and public links (viewer)
+- GET /api/apps/{name} -> inspect one hosted app, containers, and public links (viewer)
+- DELETE /api/apps/{name} -> remove Gateway Nginx configs, app containers, node state, and built zip image (admin or operator)
+- POST /api/apps/{name}/kill-replica -> stop one app replica container to trigger failure detection and self-healing (admin or operator)
+- POST /api/apps/{name}/scale body: {replicas} -> scale hosted app replicas (1..6) and reload Gateway Nginx (admin or operator)
 - Control-plane roles (JWT via Authorization: Bearer or WebSocket /ws?token=):
   - public: GET /health, POST /api/auth/login, public status endpoint
   - viewer: every GET endpoint (except /api/audit) and WebSocket /ws
-  - operator: viewer permissions + POST /api/chaos/*, POST /api/nodes/{name}/kill, scale actions, POST /api/events*, POST /api/checker/*, POST /api/storage/test-write, POST /api/scheduler/simulate, POST /api/fs/upload
+  - operator: viewer permissions + POST /api/chaos/*, POST /api/nodes/{name}/kill, scale actions, POST /api/apps, DELETE /api/apps/{name}, POST /api/apps/{name}/kill-replica, POST /api/apps/{name}/scale, POST /api/events*, POST /api/checker/*, POST /api/storage/test-write, POST /api/scheduler/simulate, POST /api/fs/upload
   - admin: operator permissions + POST /api/config/*, app management, GET /api/audit
 Storage node (port 7000):
 - GET /health -> status, node

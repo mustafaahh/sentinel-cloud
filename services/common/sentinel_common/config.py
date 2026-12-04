@@ -265,3 +265,31 @@ def get_security_config(config_path: str | Path | None = None) -> dict[str, Any]
         "token_minutes": int(security.get("token_minutes", 60)),
         "rate_limit_per_s": rates,
     }
+
+
+def get_hosting_config(config_path: str | Path | None = None) -> dict[str, Any]:
+    """Return app hosting limits and allowed images from config.yaml."""
+    default_allowed = ["nginx:alpine", "httpd:alpine"]
+    try:
+        cfg = load_config(config_path)
+    except FileNotFoundError:
+        cfg = {}
+    hosting = cfg.get("hosting") if isinstance(cfg, dict) else None
+    if not isinstance(hosting, dict):
+        hosting = {}
+
+    raw_images = hosting.get("allowed_images")
+    if isinstance(raw_images, list):
+        allowed_images = [str(img).strip() for img in raw_images if str(img).strip()]
+    else:
+        allowed_images = list(default_allowed)
+
+    return {
+        "max_apps": max(1, int(hosting.get("max_apps", 5))),
+        "default_replicas": max(1, int(hosting.get("default_replicas", 3))),
+        "max_replicas": max(1, int(hosting.get("max_replicas", 6))),
+        "max_zip_mb": max(1, int(hosting.get("max_zip_mb", 10))),
+        "app_cpu": max(0.05, float(hosting.get("app_cpu", 0.25))),
+        "app_mem_mb": max(32, int(hosting.get("app_mem_mb", 64))),
+        "allowed_images": allowed_images,
+    }

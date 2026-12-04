@@ -16,7 +16,22 @@ import urllib.request
 
 
 def check_node_health(name: str, role: str = "api") -> tuple[bool, bool, float]:
-    """Check health of a single node via GET /health (8000 api, 7000 storage, 7200 chunk)."""
+    """Check health of a node (8000 api, 7000 storage, 7200 chunk, 7310 worker, 80 app)."""
+    if role == "app":
+        port = int(os.getenv("APP_PORT", "80"))
+        url = f"http://{name}:{port}/"
+        t0 = time.time()
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Sentinel-Controller"})
+            with urllib.request.urlopen(req, timeout=0.8) as resp:
+                latency = (time.time() - t0) * 1000.0
+                if 200 <= resp.status < 400:
+                    return True, True, latency
+                return False, False, latency
+        except Exception:
+            latency = (time.time() - t0) * 1000.0
+            return False, False, latency
+
     if role == "storage":
         port = int(os.getenv("STORAGE_PORT", "7000"))
     elif role == "chunk":

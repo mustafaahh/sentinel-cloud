@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -48,6 +49,8 @@ try:
         parse_multipart_upload,
         upload_fs_file,
     )
+    from hosting import HostingManager
+    from hosting_utils import HostingError, parse_deploy_payload
     from oom_watcher import DockerOOMWatcher
     from security import LoginLockoutManager, SecurityTracker
     from sla_engine import SLAEngine, load_sla_config
@@ -81,6 +84,7 @@ except ImportError:
         parse_multipart_upload,
         upload_fs_file,
     )
+    from app.hosting import HostingError, HostingManager, parse_deploy_payload  # type: ignore[no-redef]
     from app.oom_watcher import DockerOOMWatcher  # type: ignore[no-redef]
     from app.security import LoginLockoutManager, SecurityTracker  # type: ignore[no-redef]
     from app.sla_engine import SLAEngine, load_sla_config  # type: ignore[no-redef]
@@ -158,6 +162,7 @@ class NodeState:
     first_failure_time: Optional[float] = None
     kill_time: Optional[float] = None
     failed_time: Optional[float] = None
+    app_name: Optional[str] = None
 
 
 nodes: dict[str, NodeState] = {}
@@ -249,7 +254,7 @@ async def replace_chunk_node(failed_node_name: str) -> bool:
 
 
 def node_to_dict(n: NodeState) -> dict:
-    return {
+    payload: dict[str, Any] = {
         "name": n.name,
         "role": n.role,
         "zone": n.zone,
@@ -257,10 +262,45 @@ def node_to_dict(n: NodeState) -> dict:
         "last_latency_ms": n.last_latency_ms,
         "consecutive_failures": n.consecutive_failures,
     }
+    if n.app_name is not None:
+        payload["app"] = n.app_name
+    return payload
 
 
 def notify_node_changed(n: NodeState) -> None:
     event_bus.publish_node(node_to_dict(n))
+
+
+async def _check_app_health_async(name: str) -> tuple[bool, bool, float]:
+    return await _bounded_health_check(name, "app")
+
+
+_health_executor = ThreadPoolExecutor(max_workers=32, thread_name_prefix="health")
+
+
+async def _bounded_health_check(name: str, role: str) -> tuple[bool, bool, float]:
+    """Run check_node_health with a hard timeout so Docker DNS NXDOMAIN cannot stall the loop."""
+    loop = asyncio.get_running_loop()
+    try:
+        return await asyncio.wait_for(
+            loop.run_in_executor(_health_executor, check_node_health, name, role),
+            timeout=1.2,
+        )
+    except asyncio.TimeoutError:
+        return False, False, 1200.0
+
+
+hosting_manager = HostingManager(
+    node_getter=lambda: nodes,
+    node_factory=NodeState,
+    node_notifier=notify_node_changed,
+    event_adder=lambda **kw: add_event(**kw),
+    docker_client_getter=lambda: docker_client,
+    health_checker=_check_app_health_async,
+    apps_conf_dir=Path(UPSTREAMS_PATH).parent / "apps",
+    edge_network_override=os.getenv("EDGE_NETWORK_NAME") or None,
+    gateway_container=GATEWAY_CONTAINER,
+)
 
 
 def add_event(
@@ -371,50 +411,81 @@ def sync_upstreams():
             logger.error("Error writing upstreams config: %s", e)
 
 
+def _fetch_managed_container_records() -> list[tuple[str, str, dict[str, Any]]]:
+    """Fetch managed container (name, status, labels) in one Docker API call when possible."""
+    if not docker_client:
+        return []
+    api_client = getattr(docker_client, "api", None)
+    if api_client is not None and hasattr(api_client, "containers"):
+        raw = api_client.containers(all=True, filters={"label": MANAGED_LABEL})
+        out: list[tuple[str, str, dict[str, Any]]] = []
+        for item in raw:
+            names = item.get("Names") or []
+            if not names:
+                continue
+            cname = str(names[0]).lstrip("/")
+            status = str(item.get("State", "")).lower()
+            labels = dict(item.get("Labels") or {})
+            out.append((cname, status, labels))
+        return out
+    containers = docker_client.containers.list(all=True, filters={"label": MANAGED_LABEL})
+    return [
+        (c.name, str(getattr(c, "status", "")).lower(), dict(getattr(c, "labels", None) or {}))
+        for c in containers
+    ]
+
+
+def _apply_discovered_nodes(records: list[tuple[str, str, dict[str, Any]]]) -> None:
+    current_names = set()
+    for name, status, labels in records:
+        current_names.add(name)
+        zone = labels.get("sentinel.zone", "zone-a")
+        role = labels.get("sentinel.role", "api")
+        app_name = labels.get("sentinel.app")
+        if name not in nodes:
+            node = NodeState(
+                name=name,
+                zone=zone,
+                state="starting" if status == "running" else "failed",
+                role=role,
+                app_name=app_name,
+            )
+            nodes[name] = node
+            notify_node_changed(node)
+        else:
+            if nodes[name].role != role:
+                nodes[name].role = role
+            if nodes[name].app_name != app_name:
+                nodes[name].app_name = app_name
+
+    # Prune dead nodes no longer in Docker (keep nodes currently replacing)
+    dead_keys = [
+        k
+        for k in list(nodes.keys())
+        if k not in current_names
+        and not k.startswith("missing-")
+        and nodes[k].state != "replacing"
+    ]
+    for k in dead_keys:
+        del nodes[k]
+    if dead_keys:
+        remaining_healthy = [
+            n.name for n in nodes.values() if n.role == "api" and n.state == "healthy"
+        ]
+        if remaining_healthy:
+            try:
+                write_upstreams_conf(UPSTREAMS_PATH, remaining_healthy)
+                reload_nginx()
+            except Exception as e:
+                logger.error("Error updating upstreams after pruning dead nodes: %s", e)
+
+
 def discover_managed_nodes():
     """Discovers nodes by label sentinel.managed=true, never hard-coded."""
     if not docker_client:
         return
     try:
-        managed_containers = docker_client.containers.list(all=True, filters={"label": MANAGED_LABEL})
-        current_names = set()
-        for c in managed_containers:
-            name = c.name
-            current_names.add(name)
-            zone = c.labels.get("sentinel.zone", "zone-a")
-            role = c.labels.get("sentinel.role", "api")
-            if name not in nodes:
-                node = NodeState(
-                    name=name,
-                    zone=zone,
-                    state="starting" if c.status == "running" else "failed",
-                    role=role,
-                )
-                nodes[name] = node
-                notify_node_changed(node)
-            elif nodes[name].role != role:
-                nodes[name].role = role
-
-        # Prune dead nodes no longer in Docker (keep nodes currently replacing)
-        dead_keys = [
-            k
-            for k in list(nodes.keys())
-            if k not in current_names
-            and not k.startswith("missing-")
-            and nodes[k].state != "replacing"
-        ]
-        for k in dead_keys:
-            del nodes[k]
-        if dead_keys:
-            remaining_healthy = [
-                n.name for n in nodes.values() if n.role == "api" and n.state == "healthy"
-            ]
-            if remaining_healthy:
-                try:
-                    write_upstreams_conf(UPSTREAMS_PATH, remaining_healthy)
-                    reload_nginx()
-                except Exception as e:
-                    logger.error("Error updating upstreams after pruning dead nodes: %s", e)
+        _apply_discovered_nodes(_fetch_managed_container_records())
     except Exception as e:
         logger.error("Error discovering managed nodes: %s", e)
 
@@ -680,10 +751,16 @@ async def health_monitor_loop():
     """Health monitor: every second check GET /health (port 8000 for API, 7000 for storage)."""
     while True:
         try:
-            discover_managed_nodes()
-            current_nodes = [n for n in list(nodes.values()) if n.state != "replacing"]
+            if docker_client:
+                records = await asyncio.to_thread(_fetch_managed_container_records)
+                _apply_discovered_nodes(records)
+            current_nodes = [
+                n for n in list(nodes.values())
+                if n.state != "replacing"
+                and not (n.role == "app" and n.state == "starting" and hosting_manager.is_app_locked(n.app_name))
+            ]
             results = await asyncio.gather(
-                *(asyncio.to_thread(check_node_health, n.name, n.role) for n in current_nodes),
+                *(_bounded_health_check(n.name, n.role) for n in current_nodes),
                 return_exceptions=True,
             )
 
@@ -745,6 +822,15 @@ async def health_monitor_loop():
                     asyncio.create_task(replace_chunk_node(node.name))
                 elif node.role == "api":
                     asyncio.create_task(replace_node(node.name))
+                elif node.role == "app":
+                    add_event(
+                        event_type="app_replica_failed",
+                        node=node.name,
+                        message=f"App replica {node.name} ({node.app_name or 'app'}) failed after {node.consecutive_failures} missed checks",
+                        severity="critical",
+                        data={"app": node.app_name, "replica": node.name, "zone": node.zone},
+                    )
+                    asyncio.create_task(hosting_manager.recover_failed_replica(node.name))
         except Exception as e:
             logger.error("Error in health monitor loop: %s", e)
 
@@ -770,6 +856,8 @@ async def cluster_size_check_loop():
                     and not chunk_recovery.is_recovering(chunk_node.name)
                 ):
                     asyncio.create_task(replace_chunk_node(chunk_node.name))
+
+            await hosting_manager.reconcile_apps()
 
             if replacement_lock.locked() or autoscaler.is_scaling:
                 continue
@@ -832,6 +920,7 @@ async def lifespan(app: FastAPI):
     get_jwt_secret(warn=True)
     discover_managed_nodes()
     sync_upstreams()
+    hosting_manager.startup_sync()
 
     oom_watcher.start(asyncio.get_running_loop())
     task_monitor = asyncio.create_task(health_monitor_loop())
@@ -1637,6 +1726,87 @@ async def get_fs_download(name: str, _user: AuthUser = Depends(require_viewer)):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# One-Click Website Hosting Endpoints (P31)
+# ---------------------------------------------------------------------------
+class AppScaleBody(BaseModel):
+    replicas: int
+
+
+@app.post("/api/apps")
+async def post_deploy_app(
+    request: Request,
+    _user: AuthUser = Depends(require_operator),
+):
+    """Deploy a static zip or allowlisted container image as a self-healing hosted app."""
+    content_type = request.headers.get("content-type", "")
+    raw_body = await request.body()
+    try:
+        payload = parse_deploy_payload(content_type, raw_body, request.query_params)
+        return await hosting_manager.deploy_app(
+            name=payload.get("name"),
+            replicas=payload.get("replicas"),
+            zip_bytes=payload.get("zip_bytes"),
+            image=payload.get("image"),
+        )
+    except HostingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@app.get("/api/apps")
+def get_apps(_user: AuthUser = Depends(require_viewer)):
+    return hosting_manager.list_apps()
+
+
+@app.get("/api/apps/{name}")
+def get_app_details(name: str, _user: AuthUser = Depends(require_viewer)):
+    try:
+        return hosting_manager.get_app(name)
+    except HostingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@app.delete("/api/apps/{name}")
+async def delete_app_endpoint(name: str, _user: AuthUser = Depends(require_operator)):
+    try:
+        return await hosting_manager.delete_app(name)
+    except HostingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@app.post("/api/apps/{name}/kill-replica")
+async def post_kill_app_replica(
+    name: str,
+    request: Request,
+    _user: AuthUser = Depends(require_operator),
+):
+    replica: Optional[str] = None
+    try:
+        raw = await request.body()
+        if raw.strip():
+            data = json.loads(raw)
+            if isinstance(data, dict) and data.get("replica"):
+                replica = str(data["replica"])
+    except Exception:
+        pass
+    try:
+        return await hosting_manager.kill_replica(name, replica=replica)
+    except HostingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@app.post("/api/apps/{name}/scale")
+async def post_scale_app(
+    name: str,
+    body: AppScaleBody,
+    _user: AuthUser = Depends(require_operator),
+):
+    try:
+        return await hosting_manager.scale_app(name, body.replicas)
+    except HostingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
 
 @app.websocket("/ws")
