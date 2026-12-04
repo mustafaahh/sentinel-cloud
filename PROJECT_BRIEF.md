@@ -164,3 +164,21 @@ cluster (api_replicas 3, min 2, max 8), health (interval_s 1, suspect_after 2, f
 4. If you added endpoints, append them to section 7 of this brief. 
 5. Local git only: git add -A and git commit -m with the task id. Never push anywhere. 
 6. Print a 5-line summary and STOP. Do not start the next task.
+
+## 11. DESIGN SOURCE OF TRUTH (dashboard)
+- design/reference/sentinel-prototype.html is the approved design (Sentinel Prototype 2.1). Open it in a browser and read its HTML, CSS and JS before any dashboard task. Match its colors, type, spacing, layout, components and motion. Do not invent another style.
+- Dashboard stack: React 18 + TypeScript + Vite, plain CSS variables, no UI library, no chart library, no router library (hash routes).
+- Dark tokens (default): bg #0b0a12, surface #11101a, surface2 #171522, surface3 #1e1b2c, line #292538, line2 #39334d, text #f3f0fb, muted #918ba5, subtle #6d667f, violet #9b70ff, violet2 #7546e8, lav #c4a9ff, cyan #66d7e8, green #55d6a1, amber #f1b75c, red #ff647e, radius 12px.
+- Light tokens ([data-theme=light]): bg #f2f0f7, surface #ffffff, surface2 #f8f6fc, surface3 #eeeaf7, line #e3deed, line2 #d3cbe3, text #211a31, muted #6e657f, subtle #8b829b, violet #7144d8, violet2 #5c32bd, lav #6542b7, cyan #168da2, green #13885f, amber #a76b13, red #cf3653.
+- Fonts: Manrope (400 to 800) for text, DM Mono (400, 500) for labels and numbers, with system fallbacks.
+- Shell: fixed 244px sidebar with the hex S brand mark, groups COMMAND, INFRASTRUCTURE, INTELLIGENCE, SIMULATION LABS, module numbers 00 to 11, a glowing violet bar on the active item and a profile card at the bottom. Sticky 66px top bar with breadcrumb, status pill, search (Ctrl or Cmd K), alerts, theme toggle. Floating AI orb with the label SENTINEL AI · READY. Right drawer, centered modal, search overlay. Under 820px the sidebar slides in from a menu button.
+- Module page pattern: a hero card (eyebrow SENTINEL / MODULE nn · GROUP / NAME, large title, one-line description, Refresh button, one primary button, faint watermark icon), then KPI cards, then the module's own layout. Every module keeps its own layout. Never reuse one template.
+- Layout rules (already fixed in the 2.1 prototype, keep them): a module layout is a main column plus ONE side column, and the side column is a vertical stack of panels, never panels side by side; stack to one column under 1000px; no text is clipped or overflows at 1440, 1024 and 390 px; every page has 120px bottom padding so the AI orb never covers content; the Control Center map fills its panel and its canvas resizes with the panel.
+- Honesty: data from the real backend carries no tag. Anything the backend does not provide is labelled SIMULATED on screen.
+- Visual check after every dashboard task: with Playwright take screenshots at 1440x900, 1024x768 and 390x844 of each page you built, save them in design/screens/, compare with the same page of the prototype, and fix every difference. Assert that no panel has horizontal overflow.
+
+## 12. RESOURCE RULES (Docker is capped at 3 GB)
+- Every container, in compose or started by the controller, has a memory limit: api 128m, storage 128m, chunk server 64m, fs-master 96m, batch worker 128m, controller 192m, gateway 64m, redis 64m, hosted app 64m, dashboard 64m.
+- Optional heavy parts (Prometheus, Spark, the Go benchmark, the Kubernetes comparison, extra storage nodes, extra controllers) live in compose profiles that are OFF by default.
+- Before finishing any task that adds containers, run docker stats --no-stream and report the total memory used. If the default stack uses more than 2.5 GB, stop and tell me before continuing.
+- Whatever a task adds (folders, ports, endpoints) is appended to sections 3, 4 and 7 of this brief by that task.
