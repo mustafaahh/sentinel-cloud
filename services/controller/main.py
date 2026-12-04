@@ -40,7 +40,7 @@ try:
     from cache_stats import aggregate_cache_stats, load_initial_cache_config
     from checker import checker
     from chunk_recovery import ChunkRecoveryManager
-    from docker_manager import set_docker_client, start_chunk, start_storage
+    from docker_manager import set_docker_client, start_api, start_chunk, start_storage
     from fs_proxy import (
         download_fs_file,
         fetch_fs_cluster,
@@ -48,6 +48,8 @@ try:
         parse_multipart_upload,
         upload_fs_file,
     )
+    from oom_watcher import DockerOOMWatcher
+    from security import LoginLockoutManager, SecurityTracker
     from sla_engine import SLAEngine, load_sla_config
     from storage_lab import (
         execute_test_write,
@@ -71,7 +73,7 @@ except ImportError:
     from app.cache_stats import aggregate_cache_stats, load_initial_cache_config  # type: ignore[no-redef]
     from app.checker import checker  # type: ignore[no-redef]
     from app.chunk_recovery import ChunkRecoveryManager  # type: ignore[no-redef]
-    from app.docker_manager import set_docker_client, start_chunk, start_storage  # type: ignore[no-redef]
+    from app.docker_manager import set_docker_client, start_api, start_chunk, start_storage  # type: ignore[no-redef]
     from app.fs_proxy import (  # type: ignore[no-redef]
         download_fs_file,
         fetch_fs_cluster,
@@ -79,6 +81,8 @@ except ImportError:
         parse_multipart_upload,
         upload_fs_file,
     )
+    from app.oom_watcher import DockerOOMWatcher  # type: ignore[no-redef]
+    from app.security import LoginLockoutManager, SecurityTracker  # type: ignore[no-redef]
     from app.sla_engine import SLAEngine, load_sla_config  # type: ignore[no-redef]
     from app.storage_lab import (  # type: ignore[no-redef]
         execute_test_write,
@@ -159,6 +163,21 @@ class NodeState:
 nodes: dict[str, NodeState] = {}
 replacement_lock = asyncio.Lock()
 max_known_node_index = 3
+login_lockout = LoginLockoutManager(max_failures=5, lockout_seconds=60.0)
+security_tracker = SecurityTracker(max_events=20)
+
+
+def _handle_oom_killed(container_name: str, payload: dict[str, Any]) -> None:
+    add_event(
+        event_type="oom_killed",
+        node=container_name,
+        message=f"Container {container_name} was OOM killed",
+        severity="critical",
+        data=payload,
+    )
+
+
+oom_watcher = DockerOOMWatcher(docker_client=docker_client, on_oom_killed=_handle_oom_killed)
 
 chaos_engine = ChaosEngine(
     node_getter=lambda: nodes,
@@ -249,6 +268,7 @@ def add_event(
     node: Optional[str],
     message: str,
     severity: Optional[str] = None,
+    data: Optional[Dict[str, Any]] = None,
     **kwargs,
 ) -> dict:
     if not severity:
@@ -259,23 +279,30 @@ def add_event(
         else:
             severity = "info"
 
+    merged_data = dict(data or {})
+    merged_data.update(kwargs)
+    reserved = {"id", "ts", "time", "type", "severity", "node", "message", "data"}
+    extra_kwargs = {k: v for k, v in kwargs.items() if k not in reserved}
+
     event = make_event(
         event_type=event_type,
         severity=severity,
         message=message,
         node=node,
-        data=kwargs,
-        **kwargs,
+        data=merged_data,
+        **extra_kwargs,
     )
     event_bus.publish(event)
     logger.info("EVENT [%s] (%s) %s: %s", event_type, severity, node, message)
+    if event_type == "attack_blocked":
+        security_tracker.record_block(event)
     if event_type == "conflict":
         try:
             checker.record_conflict_sync(
                 {
-                    "key": str(kwargs.get("key", "")),
+                    "key": str(merged_data.get("key", "")),
                     "node": node or "storage",
-                    "values": kwargs.get("values"),
+                    "values": merged_data.get("values"),
                     "ts": time.time(),
                 }
             )
@@ -446,33 +473,15 @@ async def replace_node(failed_node_name: str):
 
         if docker_client:
             try:
-                docker_client.containers.run(
+                await asyncio.to_thread(
+                    start_api,
+                    new_name,
+                    zone,
+                    docker_client=docker_client,
+                    edge_network=NETWORK_NAME,
                     image=image_name,
-                    name=new_name,
-                    hostname=new_name,
-                    detach=True,
-                    network=NETWORK_NAME,
-                    mem_limit="128m",
-                    environment={
-                        "NODE_NAME": new_name,
-                        "ZONE": zone,
-                        "STORAGE_NODES": os.getenv("STORAGE_NODES", "storage-1,storage-2,storage-3"),
-                        "CONTROLLER_URL": os.getenv("CONTROLLER_URL", "http://controller:9000"),
-                        "REDIS_HOST": os.getenv("REDIS_HOST", "redis"),
-                        "REDIS_PORT": os.getenv("REDIS_PORT", "6379"),
-                        "JWT_SECRET": get_jwt_secret(warn=False),
-                    },
-                    labels={
-                        "sentinel.managed": "true",
-                        "sentinel.role": "api",
-                        "sentinel.zone": zone,
-                    },
+                    limited=True,
                 )
-                try:
-                    data_net = docker_client.networks.get("sentinel_data")
-                    data_net.connect(new_name)
-                except Exception:
-                    pass
             except Exception as e:
                 logger.error("Failed to run replacement container %s: %s", new_name, e)
                 return
@@ -556,33 +565,14 @@ async def handle_scale_up(target_count: int):
         if docker_client:
             try:
                 await asyncio.to_thread(
-                    docker_client.containers.run,
+                    start_api,
+                    new_name,
+                    chosen_zone,
+                    docker_client=docker_client,
+                    edge_network=NETWORK_NAME,
                     image=image_name,
-                    name=new_name,
-                    hostname=new_name,
-                    detach=True,
-                    network=NETWORK_NAME,
-                    mem_limit="128m",
-                    environment={
-                        "NODE_NAME": new_name,
-                        "ZONE": chosen_zone,
-                        "STORAGE_NODES": os.getenv("STORAGE_NODES", "storage-1,storage-2,storage-3"),
-                        "CONTROLLER_URL": os.getenv("CONTROLLER_URL", "http://controller:9000"),
-                        "REDIS_HOST": os.getenv("REDIS_HOST", "redis"),
-                        "REDIS_PORT": os.getenv("REDIS_PORT", "6379"),
-                        "JWT_SECRET": get_jwt_secret(warn=False),
-                    },
-                    labels={
-                        "sentinel.managed": "true",
-                        "sentinel.role": "api",
-                        "sentinel.zone": chosen_zone,
-                    },
+                    limited=True,
                 )
-                try:
-                    data_net = docker_client.networks.get("sentinel_data")
-                    data_net.connect(new_name)
-                except Exception:
-                    pass
             except Exception as e:
                 logger.error("Failed to run autoscaled container %s: %s", new_name, e)
                 break
@@ -843,11 +833,13 @@ async def lifespan(app: FastAPI):
     discover_managed_nodes()
     sync_upstreams()
 
+    oom_watcher.start(asyncio.get_running_loop())
     task_monitor = asyncio.create_task(health_monitor_loop())
     task_size = asyncio.create_task(cluster_size_check_loop())
     task_metrics = asyncio.create_task(metrics_collector_loop())
     task_autoscale = asyncio.create_task(autoscaler_loop())
     yield
+    oom_watcher.stop()
     task_monitor.cancel()
     task_size.cancel()
     task_metrics.cancel()
@@ -859,7 +851,7 @@ app = FastAPI(title="Sentinel Controller", lifespan=lifespan)
 
 @app.middleware("http")
 async def audit_middleware(request: Request, call_next):
-    if request.method.upper() == "GET":
+    if request.method.upper() == "GET" or request.url.path.startswith("/internal/"):
         return await call_next(request)
     request.state.auth_user = "anonymous"
     request.state.auth_role = "anonymous"
@@ -905,12 +897,120 @@ class LoginRequest(BaseModel):
     password: str
 
 
+def _get_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
 @app.post("/api/auth/login")
 def post_auth_login(body: LoginRequest, request: Request):
-    result = login_user(body.username, body.password)
+    client_ip = _get_client_ip(request)
+    locked, remaining_s = login_lockout.is_locked(body.username, client_ip)
+    if locked:
+        request.state.auth_user = body.username
+        request.state.auth_role = "anonymous"
+        add_event(
+            event_type="attack_blocked",
+            node="controller",
+            message=f"Blocked login for locked user '{body.username}' from {client_ip}",
+            severity="warning",
+            data={
+                "type": "bruteforce",
+                "source": "controller",
+                "username": body.username,
+                "ip": client_ip,
+                "locked": True,
+                "remaining_s": remaining_s,
+            },
+        )
+        retry_after = str(max(1, int(remaining_s) + 1))
+        return JSONResponse(
+            status_code=429,
+            content={
+                "detail": f"Too many failed logins. Locked for {retry_after}s.",
+                "error": "bruteforce_locked",
+                "remaining_s": remaining_s,
+            },
+            headers={"Retry-After": retry_after},
+        )
+
+    try:
+        result = login_user(body.username, body.password)
+    except HTTPException as exc:
+        locked_now, attempts, rem = login_lockout.record_failure(body.username, client_ip)
+        request.state.auth_user = body.username
+        request.state.auth_role = "anonymous"
+        add_event(
+            event_type="attack_blocked",
+            node="controller",
+            message=(
+                f"Login failed ({attempts}/5) for '{body.username}' from {client_ip}; locked for 60s"
+                if locked_now
+                else f"Login failed ({attempts}/5) for '{body.username}' from {client_ip}"
+            ),
+            severity="critical" if locked_now else "warning",
+            data={
+                "type": "bruteforce",
+                "source": "controller",
+                "username": body.username,
+                "ip": client_ip,
+                "attempts": attempts,
+                "locked": locked_now,
+                "remaining_s": rem,
+            },
+        )
+        raise exc
+
+    login_lockout.record_success(body.username, client_ip)
     request.state.auth_user = result["username"]
     request.state.auth_role = result["role"]
     return result
+
+
+@app.get("/api/security/summary")
+def get_security_summary(_user: AuthUser = Depends(require_viewer)):
+    return security_tracker.get_summary(login_lockout.get_active_lockouts())
+
+
+@app.api_route(
+    "/internal/security/gateway-block",
+    methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
+)
+def post_gateway_block(
+    request: Request,
+    type: str = Query(default="flood"),
+    status: int = Query(default=429),
+):
+    attack_type = type.strip().lower()
+    if attack_type not in ("flood", "oversize"):
+        attack_type = "flood"
+    http_status = 413 if (attack_type == "oversize" or status == 413) else 429
+    client_ip = _get_client_ip(request)
+    orig_uri = request.headers.get("x-original-uri", "/")
+    add_event(
+        event_type="attack_blocked",
+        node="sentinel-gateway",
+        message=f"Gateway blocked {attack_type} request ({http_status}) from {client_ip} on {orig_uri}",
+        severity="warning",
+        data={
+            "type": attack_type,
+            "source": "gateway",
+            "ip": client_ip,
+            "path": orig_uri,
+            "status": http_status,
+        },
+    )
+    detail = (
+        "Gateway client_max_body_size 64k exceeded"
+        if http_status == 413
+        else "Gateway rate or connection limit exceeded"
+    )
+    return JSONResponse(
+        status_code=http_status,
+        content={"error": attack_type, "detail": detail},
+    )
 
 
 @app.get("/api/audit")
@@ -963,7 +1063,7 @@ def post_event(evt: EventCreate, _user: AuthUser = Depends(require_operator)):
         node=evt.node,
         message=evt.message,
         severity=evt.severity,
-        **(evt.data or {}),
+        data=evt.data,
     )
     return event
 

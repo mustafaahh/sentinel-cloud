@@ -5,6 +5,8 @@ cluster:
   max: 8
   placement: spread
   max_nodes_per_zone: 4
+  api_cpu: 0.5
+  api_mem_mb: 256
 
 health:
   interval_s: 1
@@ -44,10 +46,17 @@ sla:
   penalty_per_violation_minute: 10
 
 tenants:
-  - gold
-  - silver
-  - bronze
+  gold:
+    api_key: sentinel-gold-key
+  silver:
+    api_key: sentinel-silver-key
+  bronze:
+    api_key: sentinel-bronze-key
 
 security:
   enabled: true
   token_minutes: 60
+  rate_limit_per_s:
+    gold: 50
+    silver: 20
+    bronze: 5

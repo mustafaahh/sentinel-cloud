@@ -62,7 +62,7 @@ API service (port 8000):
 Controller (port 9000): 
 - GET /api/nodes, GET /api/nodes/{name}, POST /api/nodes/{name}/kill 
 - GET /events?limit=100, POST /api/events/ingest, WebSocket /ws (pushes every event and node change) 
-- POST /api/chaos/{action} -> apply chaos action: kill_api, kill_storage, kill_chunk, kill_worker, kill_cache, corrupt_chunk, delay, drop, cpu_stress, spike, recover_all, partition_storage, heal_partition
+- POST /api/chaos/{action} -> apply chaos action: kill_api, kill_storage, kill_chunk, kill_worker, kill_cache, corrupt_chunk, delay, drop, cpu_stress, spike, noisy_neighbor, oom_demo, recover_all, partition_storage, heal_partition
 - GET /api/chaos/active -> list active chaos faults with seconds remaining
 - GET /api/metrics/summary -> latest aggregated metrics summary (rps, error_rate, p50, p95, p99, cpu_percent, healthy_nodes)
 - GET /api/metrics/history?seconds=120 -> list of metrics summary points for the given past seconds (max 600)
@@ -92,7 +92,8 @@ Controller (port 9000):
 - GET /api/sla -> rolling-window SLO status (availability, p95, p99 with current, target, budget_remaining_pct, burn_rate, status), violation_minutes, and penalty
 - GET /api/sla/report -> JSON SLA report with uptime, incidents (from events), avg_mttd_s, avg_mttr_s, budget_used, and penalty
 - GET /api/sla/report.md -> Markdown-formatted SLA report
-- POST /api/auth/login body: {username, password} -> JWT access token with username and role (public)
+- POST /api/auth/login body: {username, password} -> JWT access token with username and role (public; 5 failed logins per user+IP lock for 60s with HTTP 429)
+- GET /api/security/summary -> blocked counts by type (flood, bruteforce, oversize, injection, cross_tenant), last 20 blocked events, and active lockouts (viewer)
 - GET /api/audit?limit=100 -> recent non-GET controller audit log entries from /data/audit.log (admin only)
 - Control-plane roles (JWT via Authorization: Bearer or WebSocket /ws?token=):
   - public: GET /health, POST /api/auth/login, public status endpoint

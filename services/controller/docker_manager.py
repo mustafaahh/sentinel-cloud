@@ -8,11 +8,24 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 import re
+import sys
 from typing import Any, Optional
+
+_common = str(Path(__file__).resolve().parent.parent / "common")
+if os.path.isdir(_common) and _common not in sys.path:
+    sys.path.insert(0, _common)
+_root_common = str(Path(__file__).resolve().parent.parent.parent / "services" / "common")
+if os.path.isdir(_root_common) and _root_common not in sys.path:
+    sys.path.insert(0, _root_common)
+
+from sentinel_common.config import get_cluster_config  # noqa: E402
 
 logger = logging.getLogger("docker_manager")
 
+_DEFAULT_API_IMAGE = "sentinel-cloud-api:latest"
+_DEFAULT_EDGE_NETWORK = "sentinel-net"
 _DEFAULT_STORAGE_IMAGE = "sentinel-cloud-storage:latest"
 _DEFAULT_CHUNK_IMAGE = "sentinel-cloud-fs-chunk:latest"
 _DEFAULT_DATA_NETWORK = "sentinel_data"
@@ -325,4 +338,194 @@ def start_chunk(
         "network": resolved_net,
         "image": resolved_img,
         "host_port": resolved_port,
+    }
+
+
+def get_api_limits(config_path: Optional[str | Path] = None) -> tuple[int, str, float, int]:
+    """Return (nano_cpus, mem_limit_str, api_cpu, api_mem_mb) from cluster config."""
+    try:
+        cfg = get_cluster_config(config_path)
+        api_cpu = float(cfg.get("api_cpu", 0.5))
+        api_mem_mb = int(cfg.get("api_mem_mb", 256))
+    except Exception:
+        api_cpu = 0.5
+        api_mem_mb = 256
+    nano_cpus = max(100_000_000, int(round(api_cpu * 1_000_000_000)))
+    mem_limit = f"{max(32, api_mem_mb)}m"
+    return nano_cpus, mem_limit, api_cpu, api_mem_mb
+
+
+def resolve_api_image(
+    client: Any,
+    explicit_image: Optional[str] = None,
+) -> str:
+    """Resolve API Docker image from explicit arg, env, running API nodes, or default."""
+    if explicit_image:
+        return explicit_image
+    env_img = os.environ.get("API_IMAGE", "").strip()
+    if env_img:
+        return env_img
+    if client is not None:
+        try:
+            managed = client.containers.list(all=True, filters={"label": "sentinel.role=api"})
+            for c in managed:
+                tags = getattr(getattr(c, "image", None), "tags", None) or []
+                if tags:
+                    return str(tags[0])
+                img_id = getattr(getattr(c, "image", None), "id", None)
+                if img_id:
+                    return str(img_id)
+        except Exception:
+            pass
+        try:
+            client.images.get("sentinel-api:latest")
+            return "sentinel-api:latest"
+        except Exception:
+            pass
+    return _DEFAULT_API_IMAGE
+
+
+def remove_container(name: str, docker_client: Optional[Any] = None) -> bool:
+    """Stop and remove a container by name if it exists."""
+    client = docker_client if docker_client is not None else _default_client
+    if client is None:
+        return False
+    try:
+        container = client.containers.get(name)
+    except Exception:
+        return False
+    try:
+        container.stop(timeout=1)
+    except Exception:
+        pass
+    try:
+        container.remove(force=True)
+        return True
+    except Exception as exc:
+        logger.warning("Failed to remove container %s: %s", name, exc)
+        return False
+
+
+def start_api(
+    name: str,
+    zone: str,
+    docker_client: Optional[Any] = None,
+    edge_network: Optional[str] = None,
+    data_network: Optional[str] = None,
+    image: Optional[str] = None,
+    limited: bool = True,
+    cpu_burn: bool = False,
+    cpu_burn_workers: int = 1,
+    managed: bool = True,
+    role: str = "api",
+    connect_data_network: bool = True,
+    config_path: Optional[str | Path] = None,
+) -> dict[str, Any]:
+    """Start an API (or noisy-neighbor) container applying cluster resource limits."""
+    client = docker_client if docker_client is not None else _default_client
+    if client is None:
+        raise RuntimeError("Docker client unavailable")
+
+    remove_container(name, docker_client=client)
+
+    resolved_img = resolve_api_image(client, explicit_image=image)
+    resolved_net = edge_network or os.environ.get("NETWORK_NAME", _DEFAULT_EDGE_NETWORK)
+    resolved_data_net = data_network or os.environ.get("DATA_NETWORK_NAME", _DEFAULT_DATA_NETWORK)
+
+    env: dict[str, str] = {
+        "NODE_NAME": name,
+        "ZONE": zone,
+        "STORAGE_NODES": os.environ.get("STORAGE_NODES", _DEFAULT_STORAGE_NODES),
+        "CONTROLLER_URL": os.environ.get("CONTROLLER_URL", "http://controller:9000"),
+        "REDIS_HOST": os.environ.get("REDIS_HOST", "redis"),
+        "REDIS_PORT": os.environ.get("REDIS_PORT", "6379"),
+    }
+    jwt_secret = os.environ.get("JWT_SECRET", "").strip()
+    if jwt_secret:
+        env["JWT_SECRET"] = jwt_secret
+    if cpu_burn:
+        env["CPU_BURN"] = "true"
+        if cpu_burn_workers > 1:
+            env["CPU_BURN_WORKERS"] = str(int(cpu_burn_workers))
+
+    run_kwargs: dict[str, Any] = {
+        "image": resolved_img,
+        "name": name,
+        "hostname": name,
+        "detach": True,
+        "network": resolved_net,
+        "environment": env,
+        "labels": {
+            "sentinel.managed": "true" if managed else "false",
+            "sentinel.role": role,
+            "sentinel.zone": zone,
+        },
+    }
+
+    nano_cpus: Optional[int] = None
+    mem_limit: Optional[str] = None
+    if limited:
+        nano_cpus, mem_limit, _, _ = get_api_limits(config_path)
+        run_kwargs["nano_cpus"] = nano_cpus
+        run_kwargs["mem_limit"] = mem_limit
+
+    client.containers.run(**run_kwargs)
+
+    if connect_data_network and resolved_data_net:
+        try:
+            dnet = client.networks.get(resolved_data_net)
+            dnet.connect(name)
+        except Exception:
+            pass
+
+    return {
+        "name": name,
+        "zone": zone,
+        "image": resolved_img,
+        "network": resolved_net,
+        "limited": bool(limited),
+        "nano_cpus": nano_cpus,
+        "mem_limit": mem_limit,
+    }
+
+
+def start_oom_demo(
+    name: str = "oom-demo",
+    mem_limit_mb: int = 32,
+    docker_client: Optional[Any] = None,
+    image: Optional[str] = None,
+) -> dict[str, Any]:
+    """Start a short-lived container that allocates memory until OOM-killed."""
+    client = docker_client if docker_client is not None else _default_client
+    if client is None:
+        raise RuntimeError("Docker client unavailable")
+
+    remove_container(name, docker_client=client)
+    resolved_img = resolve_api_image(client, explicit_image=image)
+    limit_str = f"{max(8, int(mem_limit_mb))}m"
+    script = (
+        "buf = []\n"
+        "while True:\n"
+        "    b = bytearray(4 * 1024 * 1024)\n"
+        "    b[::4096] = b'x' * (len(b) // 4096)\n"
+        "    buf.append(b)\n"
+    )
+    container = client.containers.run(
+        image=resolved_img,
+        name=name,
+        command=["python", "-c", script],
+        detach=True,
+        mem_limit=limit_str,
+        memswap_limit=limit_str,
+        labels={
+            "sentinel.managed": "false",
+            "sentinel.role": "oom-demo",
+            "sentinel.zone": "zone-a",
+        },
+    )
+    return {
+        "name": name,
+        "container_id": getattr(container, "id", ""),
+        "image": resolved_img,
+        "mem_limit": limit_str,
     }

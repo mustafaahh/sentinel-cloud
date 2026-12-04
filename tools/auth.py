@@ -82,3 +82,25 @@ def get_auth_headers(
         timeout=timeout,
     )
     return {"Authorization": f"Bearer {token}"}
+
+
+def get_api_key(tenant: str = "gold") -> str:
+    """Return configured X-API-Key for a tenant from config.yaml."""
+    from pathlib import Path
+    import sys
+
+    common_dir = str(Path(__file__).resolve().parent.parent / "services" / "common")
+    if common_dir not in sys.path:
+        sys.path.insert(0, common_dir)
+    from sentinel_common.config import get_tenant_api_keys
+
+    keys = get_tenant_api_keys()
+    key = keys.get(tenant) or os.environ.get("SENTINEL_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError(f"No API key configured for tenant '{tenant}'")
+    return key
+
+
+def get_api_key_headers(tenant: str = "gold") -> dict[str, str]:
+    """Return X-API-Key header for the given tenant."""
+    return {"X-API-Key": get_api_key(tenant)}

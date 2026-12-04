@@ -47,6 +47,8 @@ def make_event(
     utc_now = datetime.now(timezone.utc).isoformat()
     evt_data = dict(data or {})
     evt_data.update(kwargs)
+    reserved = {"id", "ts", "time", "type", "severity", "node", "message", "data"}
+    extra_top = {k: v for k, v in kwargs.items() if k not in reserved}
     event = {
         "id": f"evt_{uuid.uuid4().hex[:12]}",
         "ts": utc_now,
@@ -56,7 +58,7 @@ def make_event(
         "node": node,
         "message": message,
         "data": evt_data,
-        **kwargs,
+        **extra_top,
     }
     return event
 

@@ -26,13 +26,14 @@ _repo_root = str(Path(__file__).resolve().parent.parent)
 if _repo_root not in sys.path:
     sys.path.insert(0, _repo_root)
 
-from tools.auth import get_auth_headers  # noqa: E402
+from tools.auth import get_api_key_headers, get_auth_headers  # noqa: E402
 
 GATEWAY = "http://localhost:8080"
 CONTROLLER = "http://localhost:9000"
 NODES = ["storage-1", "storage-2", "storage-3"]
 KEY_PREFIX = "cap_"
 _AUTH_HEADERS: dict[str, str] = {}
+_API_HEADERS: dict[str, str] = get_api_key_headers("gold")
 
 
 # ---------------------------------------------------------------------------
@@ -40,12 +41,12 @@ _AUTH_HEADERS: dict[str, str] = {}
 # ---------------------------------------------------------------------------
 
 def gw_put(key: str, value: str, client: httpx.Client) -> dict:
-    resp = client.put(f"{GATEWAY}/kv/{key}", json={"value": value})
+    resp = client.put(f"{GATEWAY}/kv/{key}", json={"value": value}, headers=_API_HEADERS)
     return {"status": resp.status_code, "body": resp.json() if resp.status_code in (200, 503) else resp.text}
 
 
 def gw_get(key: str, client: httpx.Client) -> dict:
-    resp = client.get(f"{GATEWAY}/kv/{key}")
+    resp = client.get(f"{GATEWAY}/kv/{key}", headers=_API_HEADERS)
     return {"status": resp.status_code, "body": resp.json() if resp.status_code in (200, 503) else resp.text}
 
 

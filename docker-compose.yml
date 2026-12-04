@@ -5,7 +5,8 @@ services:
       dockerfile: api/Dockerfile
     image: sentinel-cloud-api:latest
     container_name: api-1
-    mem_limit: 128m
+    cpus: 0.5
+    mem_limit: 256m
     expose:
       - "8000"
     environment:

@@ -35,6 +35,8 @@ SUPPORTED_ACTIONS = {
     "drop",
     "cpu_stress",
     "spike",
+    "noisy_neighbor",
+    "oom_demo",
     "recover_all",
     "partition_storage",
     "heal_partition",
@@ -59,6 +61,9 @@ class ChaosEngine:
         cache_container: Optional[str] = None,
         cache_stopper: Optional[Callable[[str], Awaitable[None]]] = None,
         cache_starter: Optional[Callable[[str], Awaitable[None]]] = None,
+        noisy_starter: Optional[Callable[..., Awaitable[Dict[str, Any]]]] = None,
+        noisy_stopper: Optional[Callable[[str], Awaitable[Any]]] = None,
+        oom_starter: Optional[Callable[..., Awaitable[Dict[str, Any]]]] = None,
     ):
         import os
 
@@ -77,6 +82,9 @@ class ChaosEngine:
         self.cache_container = cache_container or os.environ.get("CACHE_CONTAINER", "redis")
         self.cache_stopper = cache_stopper
         self.cache_starter = cache_starter
+        self.noisy_starter = noisy_starter
+        self.noisy_stopper = noisy_stopper
+        self.oom_starter = oom_starter
         self._active_faults: Dict[str, Dict[str, Any]] = {}
         self._tasks: Dict[str, asyncio.Task] = {}
         self._partition_timer_task: Optional[asyncio.Task] = None
@@ -183,6 +191,10 @@ class ChaosEngine:
             return await self._apply_drop(body, duration_s)
         elif action == "cpu_stress":
             return await self._apply_cpu_stress(body, duration_s)
+        elif action == "noisy_neighbor":
+            return await self._apply_noisy_neighbor(body, duration_s)
+        elif action == "oom_demo":
+            return await self._apply_oom_demo(body)
         elif action == "partition_storage":
             return await self._apply_partition_storage(body)
         elif action == "heal_partition":
@@ -724,6 +736,186 @@ class ChaosEngine:
             "duration_s": resolved_dur,
         }
 
+    async def _stop_noisy_container(self, name: str = "noisy-1") -> None:
+        if self.noisy_stopper is not None:
+            await self.noisy_stopper(name)
+            return
+        if self.docker_client:
+            try:
+                from docker_manager import remove_container
+            except ImportError:
+                from app.docker_manager import remove_container
+            await asyncio.to_thread(remove_container, name, self.docker_client)
+
+    async def _timer_remove_noisy(self, fault_id: str, duration_s: float, name: str, limited: bool) -> None:
+        try:
+            await asyncio.sleep(duration_s)
+            await self._stop_noisy_container(name)
+            self._active_faults.pop(fault_id, None)
+            self._tasks.pop(fault_id, None)
+            self._emit_event(
+                "chaos_ended",
+                f"Noisy neighbor {name} (limited={limited}) removed after {duration_s}s",
+                node=name,
+                data={
+                    "action": "noisy_neighbor",
+                    "node": name,
+                    "limited": limited,
+                    "reason": "expired",
+                    "fault_id": fault_id,
+                },
+            )
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.error("Error removing noisy neighbor %s: %s", name, exc)
+
+    async def _apply_noisy_neighbor(
+        self, body: Dict[str, Any], duration_s: Optional[float]
+    ) -> Dict[str, Any]:
+        raw_limited = body.get("limited", False)
+        if isinstance(raw_limited, str):
+            limited = raw_limited.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            limited = bool(raw_limited)
+        resolved_dur = 15.0 if duration_s is None else float(duration_s)
+        if resolved_dur <= 0:
+            raise HTTPException(status_code=422, detail="duration_s must be positive")
+
+        container_name = "noisy-1"
+        zone = "zone-a"
+        if self.noisy_starter is not None:
+            launch_info = await self.noisy_starter(
+                name=container_name, zone=zone, limited=limited, cpu_burn=True
+            )
+        elif self.docker_client:
+            try:
+                from docker_manager import start_api
+            except ImportError:
+                from app.docker_manager import start_api
+            try:
+                launch_info = await asyncio.to_thread(
+                    start_api,
+                    container_name,
+                    zone,
+                    docker_client=self.docker_client,
+                    limited=limited,
+                    cpu_burn=True,
+                    cpu_burn_workers=4,
+                    managed=False,
+                    role="noisy",
+                    connect_data_network=False,
+                )
+            except Exception as exc:
+                logger.error("Failed to start noisy_neighbor container: %s", exc)
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
+        else:
+            launch_info = {
+                "name": container_name,
+                "zone": zone,
+                "limited": limited,
+                "nano_cpus": None,
+                "mem_limit": None,
+            }
+
+        fault_id = f"chaos_{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        self._active_faults[fault_id] = {
+            "id": fault_id,
+            "action": "noisy_neighbor",
+            "node": container_name,
+            "target_nodes": [container_name],
+            "params": {"limited": limited, "duration_s": resolved_dur},
+            "duration_s": resolved_dur,
+            "start_time": now,
+            "end_time": now + resolved_dur,
+        }
+        self._emit_event(
+            "chaos_started",
+            f"Started noisy neighbor {container_name} in {zone} (limited={limited}) for {resolved_dur}s",
+            node=container_name,
+            data={
+                "action": "noisy_neighbor",
+                "node": container_name,
+                "zone": zone,
+                "limited": limited,
+                "duration_s": resolved_dur,
+                "fault_id": fault_id,
+            },
+        )
+        self._tasks[fault_id] = asyncio.create_task(
+            self._timer_remove_noisy(fault_id, resolved_dur, container_name, limited)
+        )
+        return {
+            "status": "applied",
+            "fault_id": fault_id,
+            "action": "noisy_neighbor",
+            "node": container_name,
+            "zone": zone,
+            "limited": limited,
+            "duration_s": resolved_dur,
+            "nano_cpus": launch_info.get("nano_cpus"),
+            "mem_limit": launch_info.get("mem_limit"),
+        }
+
+    async def _cleanup_oom_container(self, name: str, delay_s: float = 10.0) -> None:
+        try:
+            await asyncio.sleep(delay_s)
+            if self.docker_client:
+                try:
+                    from docker_manager import remove_container
+                except ImportError:
+                    from app.docker_manager import remove_container
+                await asyncio.to_thread(remove_container, name, self.docker_client)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
+    async def _apply_oom_demo(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            mem_limit_mb = int(body.get("mem_limit_mb", 32))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="Invalid mem_limit_mb") from exc
+        if mem_limit_mb <= 0:
+            raise HTTPException(status_code=422, detail="mem_limit_mb must be positive")
+
+        container_name = str(body.get("name") or "oom-demo")
+        if self.oom_starter is not None:
+            info = await self.oom_starter(name=container_name, mem_limit_mb=mem_limit_mb)
+        elif self.docker_client:
+            try:
+                from docker_manager import start_oom_demo
+            except ImportError:
+                from app.docker_manager import start_oom_demo
+            try:
+                info = await asyncio.to_thread(
+                    start_oom_demo,
+                    name=container_name,
+                    mem_limit_mb=mem_limit_mb,
+                    docker_client=self.docker_client,
+                )
+            except Exception as exc:
+                logger.error("Failed to start oom_demo container: %s", exc)
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
+        else:
+            info = {"name": container_name, "mem_limit": f"{mem_limit_mb}m", "container_id": ""}
+
+        self._emit_event(
+            "chaos_started",
+            f"Started OOM demo container {container_name} (mem_limit={mem_limit_mb}m)",
+            node=container_name,
+            data={"action": "oom_demo", "container": container_name, "mem_limit_mb": mem_limit_mb},
+        )
+        asyncio.create_task(self._cleanup_oom_container(container_name, delay_s=10.0))
+        return {
+            "status": "applied",
+            "action": "oom_demo",
+            "container": container_name,
+            "mem_limit": info.get("mem_limit", f"{mem_limit_mb}m"),
+            "container_id": info.get("container_id", ""),
+        }
+
     async def _apply_recover_all(self) -> Dict[str, Any]:
         for task in self._tasks.values():
             task.cancel()
@@ -731,6 +923,9 @@ class ChaosEngine:
 
         had_kill_cache = any(
             f.get("action") == "kill_cache" for f in self._active_faults.values()
+        )
+        had_noisy = any(
+            f.get("action") == "noisy_neighbor" for f in self._active_faults.values()
         )
         cleared_count = len(self._active_faults)
         for fault_id, fault in list(self._active_faults.items()):
@@ -746,6 +941,8 @@ class ChaosEngine:
 
         if had_kill_cache:
             await self._start_cache_container()
+        if had_noisy:
+            await self._stop_noisy_container("noisy-1")
 
         api_nodes = self.get_api_nodes()
         reset_payload = {"delay_ms": 0, "drop_pct": 0.0, "cpu_burn": False}

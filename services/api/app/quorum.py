@@ -407,10 +407,14 @@ class StorageClient:
         quorum_met = len(results) >= r_needed
 
         if not results:
+            all_missing = len(missing_nodes) >= r_needed and r_needed > 0
             raise QuorumNotMet(
-                f"quorum_unavailable: No storage nodes responded for key '{key}'",
+                f"Key '{key}' not found on storage nodes"
+                if all_missing
+                else f"quorum_unavailable: No storage nodes responded for key '{key}'",
                 nodes_answered=[],
                 quorum_needed=r_needed,
+                not_found=all_missing,
             )
 
         if not quorum_met:
@@ -558,7 +562,9 @@ class QuorumNotMet(Exception):
         message: str,
         nodes_answered: list[str] | None = None,
         quorum_needed: int = 0,
+        not_found: bool = False,
     ) -> None:
         super().__init__(message)
         self.nodes_answered = nodes_answered or []
         self.quorum_needed = quorum_needed
+        self.not_found = not_found

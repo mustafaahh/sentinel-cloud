@@ -9,10 +9,17 @@ Steps:
 6. Restart stopped storage nodes to restore cluster state.
 """
 
+from pathlib import Path
 import subprocess
 import sys
 import time
 import httpx
+
+_repo_root = str(Path(__file__).resolve().parent.parent)
+if _repo_root not in sys.path:
+    sys.path.insert(0, _repo_root)
+
+from tools.auth import get_api_key_headers  # noqa: E402
 
 GATEWAY_URL = "http://localhost:8080"
 
@@ -24,7 +31,7 @@ def run_cmd(cmd: list[str]) -> str:
 
 def main():
     print("=== Step 1: Write and read 50 keys through gateway ===")
-    client = httpx.Client(base_url=GATEWAY_URL, timeout=15.0)
+    client = httpx.Client(base_url=GATEWAY_URL, timeout=15.0, headers=get_api_key_headers("gold"))
 
     for i in range(1, 51):
         key = f"perf_key_{i}"

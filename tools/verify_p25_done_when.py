@@ -12,10 +12,11 @@ _repo_root = str(Path(__file__).resolve().parent.parent)
 if _repo_root not in sys.path:
     sys.path.insert(0, _repo_root)
 
-from tools.auth import get_auth_headers  # noqa: E402
+from tools.auth import get_api_key_headers, get_auth_headers  # noqa: E402
 
 GATEWAY_URL = "http://localhost:8080"
 CTRL_URL = "http://localhost:9000"
+_API_HEADERS = get_api_key_headers("gold")
 
 
 def _wait_healthy(client: httpx.Client, ctrl_headers: dict[str, str]) -> None:
@@ -48,7 +49,7 @@ def _bench_reads(client: httpx.Client, key: str, count: int) -> tuple[list[float
 
 def main() -> None:
     ctrl_headers = get_auth_headers(CTRL_URL, role="admin")
-    with httpx.Client(timeout=10.0) as client:
+    with httpx.Client(timeout=10.0, headers=_API_HEADERS) as client:
         _wait_healthy(client, ctrl_headers)
         client.post(f"{CTRL_URL}/api/checker/reset", headers=ctrl_headers)
 

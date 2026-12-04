@@ -181,9 +181,32 @@ async def fetch_all_storage_records(nodes: Optional[List[str]] = None) -> Dict[s
 
 
 async def execute_test_write(
-    key: str, value: str, candidate_api_nodes: Optional[List[str]] = None
+    key: str,
+    value: str,
+    candidate_api_nodes: Optional[List[str]] = None,
+    tenant: str = "gold",
 ) -> Dict[str, Any]:
     """Execute a test write by calling an API node's /kv/{key} endpoint."""
+    from pathlib import Path
+    import sys
+
+    for p in (
+        str(Path(__file__).resolve().parent.parent / "common"),
+        str(Path(__file__).resolve().parent.parent.parent / "services" / "common"),
+    ):
+        if os.path.isdir(p) and p not in sys.path:
+            sys.path.insert(0, p)
+
+    headers: Dict[str, str] = {}
+    try:
+        from sentinel_common.config import get_tenant_api_keys
+        keys = get_tenant_api_keys()
+        api_key = keys.get(tenant) or next(iter(keys.values()), "")
+        if api_key:
+            headers["X-API-Key"] = api_key
+    except Exception:
+        headers["X-API-Key"] = "sentinel-gold-key"
+
     target_apis = candidate_api_nodes or ["api-1", "api-2", "api-3"]
     encoded_key = quote(key, safe="")
 
@@ -196,7 +219,11 @@ async def execute_test_write(
                 else f"http://{api_host}:8000"
             )
             try:
-                resp = await client.put(f"{base_url}/kv/{encoded_key}", json={"value": value})
+                resp = await client.put(
+                    f"{base_url}/kv/{encoded_key}",
+                    json={"value": value},
+                    headers=headers,
+                )
                 if resp.status_code in (200, 503):
                     return {"status_code": resp.status_code, "data": resp.json()}
                 return {"status_code": resp.status_code, "error": resp.text}
@@ -206,7 +233,11 @@ async def execute_test_write(
         # Fallback to gateway if local
         for gw in ["http://sentinel-gateway:8080", "http://localhost:8080"]:
             try:
-                resp = await client.put(f"{gw}/kv/{encoded_key}", json={"value": value})
+                resp = await client.put(
+                    f"{gw}/kv/{encoded_key}",
+                    json={"value": value},
+                    headers=headers,
+                )
                 return {"status_code": resp.status_code, "data": resp.json()}
             except Exception:
                 continue

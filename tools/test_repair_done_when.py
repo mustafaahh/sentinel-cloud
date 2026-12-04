@@ -18,8 +18,11 @@ from pathlib import Path
 import httpx
 
 _root = Path(__file__).resolve().parent.parent
+if str(_root) not in sys.path:
+    sys.path.insert(0, str(_root))
 sys.path.insert(0, str(_root / "tools"))
 
+from tools.auth import get_api_key_headers  # noqa: E402
 from storage_check import fetch_via_docker, print_report  # noqa: E402
 
 GATEWAY_URL = "http://localhost:8080"
@@ -41,7 +44,7 @@ def main() -> int:
 
     print(f"\n=== Step 2: Write {KEY_COUNT} keys through gateway ===")
     ts_tag = int(time.time())
-    with httpx.Client(base_url=GATEWAY_URL, timeout=15.0) as client:
+    with httpx.Client(base_url=GATEWAY_URL, timeout=15.0, headers=get_api_key_headers("gold")) as client:
         for i in range(1, KEY_COUNT + 1):
             key = f"{PREFIX}{i:02d}"
             val = f"val_{i:02d}_{ts_tag}"

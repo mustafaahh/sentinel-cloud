@@ -26,7 +26,7 @@ _repo_root = str(Path(__file__).resolve().parent.parent)
 if _repo_root not in sys.path:
     sys.path.insert(0, _repo_root)
 
-from tools.auth import get_auth_headers  # noqa: E402
+from tools.auth import get_api_key_headers, get_auth_headers  # noqa: E402
 
 
 def _run_docker_cmd(cmd: List[str]) -> bool:
@@ -88,7 +88,8 @@ class ConsistencyTestRunner:
         print(f"  Checker reset: {reset_resp.status_code} {reset_resp.text}")
 
     async def _worker(self, worker_id: int) -> None:
-        async with httpx.AsyncClient(timeout=4.0) as client:
+        api_headers = get_api_key_headers("gold")
+        async with httpx.AsyncClient(timeout=4.0, headers=api_headers) as client:
             while not self.stop_event.is_set():
                 key = random.choice(self.keys)
                 op = "put" if random.random() < 0.5 else "get"

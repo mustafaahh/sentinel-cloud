@@ -2,12 +2,14 @@ import asyncio
 import json
 import os
 import random
+import subprocess
 import sys
 import threading
 import time
 from contextlib import asynccontextmanager
 from typing import Optional
 from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from prometheus_client import (
     Counter,
@@ -17,7 +19,7 @@ from prometheus_client import (
     CONTENT_TYPE_LATEST,
 )
 
-# Allow importing quorum module (in container: ./quorum.py; locally: services/api/app/quorum.py)
+# Allow importing quorum, cache, security modules (in container: ./; locally: services/api/app)
 sys.path.insert(0, os.path.dirname(__file__))
 _local_quorum = os.path.join(os.path.dirname(__file__), "..", "services", "api", "app")
 if os.path.exists(_local_quorum):
@@ -30,6 +32,13 @@ from quorum import (  # noqa: E402
     poll_partition_loop,
 )
 from cache import CacheClient, poll_cache_config_loop  # noqa: E402
+from security import (  # noqa: E402
+    TenantAuthManager,
+    TenantRateLimiter,
+    parse_kv_put_payload,
+    scope_key,
+    validate_kv_key,
+)
 from sentinel_common.service_auth import get_service_auth_headers  # noqa: E402
 
 NODE_NAME = os.getenv("NODE_NAME", "api-unknown")
@@ -45,6 +54,7 @@ chaos_state = {
 
 _cpu_burn_stop_event = threading.Event()
 _cpu_burn_thread: Optional[threading.Thread] = None
+_cpu_burn_procs: list[subprocess.Popen] = []
 
 
 def _cpu_burner():
@@ -60,9 +70,28 @@ def set_cpu_burn(enabled: bool):
             _cpu_burn_stop_event.clear()
             _cpu_burn_thread = threading.Thread(target=_cpu_burner, daemon=True)
             _cpu_burn_thread.start()
+        try:
+            extra_workers = max(0, int(os.getenv("CPU_BURN_WORKERS", "1")) - 1)
+        except ValueError:
+            extra_workers = 0
+        while len(_cpu_burn_procs) < extra_workers:
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "while True:\n _ = [i * i for i in range(1000)]"]
+            )
+            _cpu_burn_procs.append(proc)
     else:
         _cpu_burn_stop_event.set()
         _cpu_burn_thread = None
+        for proc in list(_cpu_burn_procs):
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        _cpu_burn_procs.clear()
 
 
 # Prometheus Metrics
@@ -115,9 +144,11 @@ class KvPutBody(BaseModel):
     value: str
 
 
-# Quorum storage client & Redis cache client (singletons)
+# Quorum storage client, Redis cache client, and security helpers (singletons)
 storage_client = StorageClient(node_name=NODE_NAME, zone=ZONE)
 cache_client = CacheClient(node_name=NODE_NAME)
+tenant_auth = TenantAuthManager()
+tenant_limiter = TenantRateLimiter()
 _checker_client = None
 _bg_checker_tasks: set[asyncio.Task] = set()
 
@@ -132,11 +163,14 @@ async def _get_checker_client():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if os.getenv("CPU_BURN", "").strip().lower() in ("1", "true", "yes", "on"):
+        set_cpu_burn(True)
     # Start background config, cache config, and partition pollers
     poller_task = asyncio.create_task(poll_config_loop())
     cache_poller_task = asyncio.create_task(poll_cache_config_loop())
     partition_task = asyncio.create_task(poll_partition_loop())
     yield
+    set_cpu_burn(False)
     poller_task.cancel()
     cache_poller_task.cancel()
     partition_task.cancel()
@@ -301,27 +335,152 @@ def _report_checker_op(
         pass
 
 
-@app.put("/kv/{key}")
-async def kv_put(key: str, request: Request):
-    ts_start = time.time()
-    val = ""
+async def _report_attack_blocked(
+    attack_type: str,
+    detail: str,
+    *,
+    tenant: Optional[str] = None,
+    path: Optional[str] = None,
+    client_ip: Optional[str] = None,
+) -> None:
+    """Report a blocked/rejected API request to controller as an attack_blocked event."""
+    controller_url = os.environ.get("CONTROLLER_URL", "http://controller:9000").rstrip("/")
     try:
-        body = await request.json()
-        if isinstance(body, dict):
-            val = str(body.get("value", ""))
-        else:
-            val = str(body)
+        client = await _get_checker_client()
+        await asyncio.wait_for(
+            client.post(
+                f"{controller_url}/api/events/ingest",
+                json={
+                    "type": "attack_blocked",
+                    "severity": "warning",
+                    "node": NODE_NAME,
+                    "message": f"Blocked {attack_type} request on {NODE_NAME}: {detail}",
+                    "data": {
+                        "type": attack_type,
+                        "source": "api",
+                        "tenant": tenant,
+                        "path": path,
+                        "ip": client_ip,
+                        "detail": detail,
+                    },
+                },
+                headers=get_service_auth_headers(NODE_NAME),
+            ),
+            timeout=0.5,
+        )
     except Exception:
-        raw_body = await request.body()
-        val = raw_body.decode(errors="replace")
+        pass
 
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+async def _authorize_kv_request(request: Request, key: str) -> tuple[Optional[str], Optional[JSONResponse]]:
+    """Authenticate X-API-Key, enforce per-tenant rate limit, and validate KV key."""
+    ip = _client_ip(request)
+    tenant = tenant_auth.authenticate(request.headers.get("x-api-key"))
+    if tenant is None:
+        await _report_attack_blocked(
+            "cross_tenant",
+            "Missing or invalid X-API-Key",
+            path=request.url.path,
+            client_ip=ip,
+        )
+        return None, JSONResponse(
+            status_code=401,
+            content={"error": "unauthorized", "detail": "Invalid or missing X-API-Key"},
+        )
+
+    hdr_tenant = request.headers.get("x-tenant", "").strip()
+    if hdr_tenant and hdr_tenant != tenant:
+        await _report_attack_blocked(
+            "cross_tenant",
+            f"X-Tenant '{hdr_tenant}' does not match tenant '{tenant}'",
+            tenant=tenant,
+            path=request.url.path,
+            client_ip=ip,
+        )
+        return None, JSONResponse(
+            status_code=403,
+            content={
+                "error": "cross_tenant_forbidden",
+                "detail": "X-Tenant header does not match X-API-Key tenant",
+            },
+        )
+
+    if not tenant_limiter.allow(tenant):
+        await _report_attack_blocked(
+            "flood",
+            f"Per-tenant rate limit exceeded for '{tenant}'",
+            tenant=tenant,
+            path=request.url.path,
+            client_ip=ip,
+        )
+        return None, JSONResponse(
+            status_code=429,
+            content={
+                "error": "rate_limit_exceeded",
+                "detail": f"Rate limit exceeded for tenant '{tenant}'",
+            },
+        )
+
+    ok_key, key_detail, attack_type = validate_kv_key(
+        key,
+        caller_tenant=tenant,
+        known_tenants=tenant_auth.known_tenants,
+    )
+    if not ok_key:
+        await _report_attack_blocked(
+            attack_type,
+            key_detail,
+            tenant=tenant,
+            path=request.url.path,
+            client_ip=ip,
+        )
+        return None, JSONResponse(
+            status_code=403 if attack_type == "cross_tenant" else 400,
+            content={"error": attack_type, "detail": key_detail},
+        )
+
+    return tenant, None
+
+
+@app.put("/kv/{key:path}")
+async def kv_put(key: str, request: Request):
+    tenant, err_resp = await _authorize_kv_request(request, key)
+    if err_resp is not None or tenant is None:
+        return err_resp
+
+    raw_body = await request.body()
+    ok_body, val, http_status, err_detail, attack_type = parse_kv_put_payload(
+        raw_body, request.headers.get("content-type")
+    )
+    if not ok_body:
+        await _report_attack_blocked(
+            attack_type,
+            err_detail,
+            tenant=tenant,
+            path=request.url.path,
+            client_ip=_client_ip(request),
+        )
+        return JSONResponse(
+            status_code=http_status,
+            content={"error": attack_type, "detail": err_detail},
+        )
+
+    scoped_key = scope_key(tenant, key)
+    ts_start = time.time()
     try:
-        result = await storage_client.put(key, val)
-        await cache_client.invalidate(key)
+        result = await storage_client.put(scoped_key, val)
+        await cache_client.invalidate(scoped_key)
         ts_end = time.time()
         _report_checker_op(
             op="put",
-            key=key,
+            key=scoped_key,
             value=val,
             version=result.get("version"),
             ok=True,
@@ -330,12 +489,15 @@ async def kv_put(key: str, request: Request):
             node=NODE_NAME,
             cached=False,
         )
-        return result
+        resp_payload = dict(result)
+        resp_payload["key"] = key
+        resp_payload["tenant"] = tenant
+        return resp_payload
     except QuorumNotMet as exc:
         ts_end = time.time()
         _report_checker_op(
             op="put",
-            key=key,
+            key=scoped_key,
             value=val,
             version=None,
             ok=False,
@@ -356,11 +518,11 @@ async def kv_put(key: str, request: Request):
             }),
             media_type="application/json",
         )
-    except Exception as exc:
+    except Exception:
         ts_end = time.time()
         _report_checker_op(
             op="put",
-            key=key,
+            key=scoped_key,
             value=val,
             version=None,
             ok=False,
@@ -371,18 +533,23 @@ async def kv_put(key: str, request: Request):
         raise
 
 
-@app.get("/kv/{key}")
-async def kv_get(key: str, response: Response):
+@app.get("/kv/{key:path}")
+async def kv_get(key: str, request: Request, response: Response):
+    tenant, err_resp = await _authorize_kv_request(request, key)
+    if err_resp is not None or tenant is None:
+        return err_resp
+
+    scoped_key = scope_key(tenant, key)
     ts_start = time.time()
     try:
         result, cache_status = await cache_client.get_or_fetch(
-            key, lambda: storage_client.get(key)
+            scoped_key, lambda: storage_client.get(scoped_key)
         )
         response.headers["X-Cache"] = cache_status
         ts_end = time.time()
         _report_checker_op(
             op="get",
-            key=key,
+            key=scoped_key,
             value=result.get("value"),
             version=result.get("version"),
             ok=True,
@@ -391,12 +558,26 @@ async def kv_get(key: str, response: Response):
             node=NODE_NAME,
             cached=(cache_status == "HIT"),
         )
-        return result
+        resp_payload = dict(result)
+        resp_payload["key"] = key
+        resp_payload["tenant"] = tenant
+        return resp_payload
     except QuorumNotMet as exc:
         ts_end = time.time()
+        if getattr(exc, "not_found", False):
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": "not_found",
+                    "detail": f"Key '{key}' not found for tenant '{tenant}'",
+                    "key": key,
+                    "tenant": tenant,
+                    "served_by": NODE_NAME,
+                },
+            )
         _report_checker_op(
             op="get",
-            key=key,
+            key=scoped_key,
             value=None,
             version=None,
             ok=False,
@@ -417,11 +598,11 @@ async def kv_get(key: str, response: Response):
             }),
             media_type="application/json",
         )
-    except Exception as exc:
+    except Exception:
         ts_end = time.time()
         _report_checker_op(
             op="get",
-            key=key,
+            key=scoped_key,
             value=None,
             version=None,
             ok=False,
