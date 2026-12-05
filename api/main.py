@@ -49,6 +49,7 @@ from voting import (  # noqa: E402
     report_vote_duplicate,
     submit_vote,
 )
+from arena_attack import ArenaFairnessLimiter, execute_arena_attack  # noqa: E402
 from sentinel_common.service_auth import get_service_auth_headers  # noqa: E402
 
 NODE_NAME = os.getenv("NODE_NAME", "api-unknown")
@@ -166,6 +167,7 @@ storage_client = StorageClient(node_name=NODE_NAME, zone=ZONE)
 cache_client = CacheClient(node_name=NODE_NAME)
 tenant_auth = TenantAuthManager()
 tenant_limiter = TenantRateLimiter()
+arena_fairness_limiter = ArenaFairnessLimiter()
 _checker_client = None
 _bg_checker_tasks: set[asyncio.Task] = set()
 
@@ -723,3 +725,24 @@ async def get_poll_results(poll: str, response: Response):
             }),
             media_type="application/json",
         )
+
+
+# ---------------------------------------------------------------------------
+# Attack Arena Endpoints (P33)
+# ---------------------------------------------------------------------------
+
+@app.get("/arena/attack/{attack_type}")
+@app.get("/arena/attack/{attack_type}/")
+@app.post("/arena/attack/{attack_type}")
+@app.post("/arena/attack/{attack_type}/")
+async def arena_attack(attack_type: str, request: Request):
+    return await execute_arena_attack(
+        attack_type,
+        request,
+        node_name=NODE_NAME,
+        tenant_auth=tenant_auth,
+        tenant_limiter=tenant_limiter,
+        fairness_limiter=arena_fairness_limiter,
+        report_block=_report_attack_blocked,
+        client_getter=_get_checker_client,
+    )

@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Attack Arena — Sentinel Cloud</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main class="arena-shell">
+    <header class="arena-header">
+      <div class="header-top">
+        <span class="eyebrow">SENTINEL CLOUD · ATTACK ARENA</span>
+        <span id="site-status-pill" class="status-pill holding">holding</span>
+      </div>
+      <h1>Attack Arena</h1>
+      <p class="subtitle">Join with a handle, hold any attack button to stress the defences, and climb the live leaderboard.</p>
+    </header>
+
+    <section class="stats-strip" aria-label="Platform telemetry">
+      <div class="stat-box">
+        <span class="stat-label">Blocked</span>
+        <strong id="stat-blocked-pct">0%</strong>
+      </div>
+      <div class="stat-box">
+        <span class="stat-label">Real-User p95</span>
+        <strong id="stat-p95">0 ms</strong>
+      </div>
+      <div class="stat-box">
+        <span class="stat-label">Availability</span>
+        <strong id="stat-avail">100%</strong>
+      </div>
+    </section>
+
+    <section id="join-card" class="card" aria-label="Join arena">
+      <form id="join-form" class="join-form">
+        <label class="field-label" for="handle-input">Your Arena Handle</label>
+        <div class="join-row">
+          <input
+            id="handle-input"
+            type="text"
+            maxlength="32"
+            placeholder="e.g. cyber-fox"
+            autocomplete="off"
+            required
+          />
+          <button id="join-btn" type="submit" class="primary-btn">Join</button>
+        </div>
+        <p id="join-error" class="error-text" hidden></p>
+      </form>
+    </section>
+
+    <section id="attack-card" class="card" aria-label="Attack controls" hidden>
+      <div class="player-bar">
+        <div>
+          <span class="player-tag" id="player-handle">Player</span>
+          <span class="player-sub" id="player-id-label"></span>
+        </div>
+        <div class="player-score-box">
+          <span class="stat-label">Score</span>
+          <strong id="player-score">0</strong>
+        </div>
+      </div>
+
+      <div class="player-mini-stats">
+        <span>Attempts: <strong id="player-attempts">0</strong></span>
+        <span>Blocked: <strong id="player-blocked">0</strong></span>
+        <span>Impact: <strong id="player-impact">0</strong></span>
+      </div>
+
+      <div class="attack-grid">
+        <button type="button" class="attack-btn" data-attack="flood">
+          <span class="atk-title">Flood</span>
+          <span class="atk-sub">Rate-limit burst (hold)</span>
+        </button>
+        <button type="button" class="attack-btn" data-attack="bruteforce">
+          <span class="atk-title">Bruteforce</span>
+          <span class="atk-sub">Login lockout (hold)</span>
+        </button>
+        <button type="button" class="attack-btn" data-attack="oversize">
+          <span class="atk-title">Oversize</span>
+          <span class="atk-sub">Payload &gt; 4 KB (hold)</span>
+        </button>
+        <button type="button" class="attack-btn" data-attack="injection">
+          <span class="atk-title">Injection</span>
+          <span class="atk-sub">Malformed keys (hold)</span>
+        </button>
+      </div>
+
+      <div id="attack-feedback" class="feedback" role="status" aria-live="polite">
+        Hold any attack button to fire (fairness cap: 50/s).
+      </div>
+    </section>
+
+    <section class="card" aria-label="Live leaderboard">
+      <div class="section-head">
+        <h2>Top 10 Leaderboard</h2>
+        <span id="player-count" class="muted-badge">0 players</span>
+      </div>
+      <div id="leaderboard-list" class="leaderboard-list">
+        <p class="empty-msg">No players yet. Join above to kick off the arena.</p>
+      </div>
+      <p id="poll-meta" class="poll-meta">Refreshing every 1s...</p>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

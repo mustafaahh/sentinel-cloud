@@ -81,14 +81,20 @@ class EventBus:
 
         self.store = EventStore(maxlen=max_store)
         self._subscribers: set[asyncio.Queue] = set()
+        self._subscriber_loops: dict[asyncio.Queue, asyncio.AbstractEventLoop] = {}
 
     def subscribe(self) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue()
         self._subscribers.add(q)
+        try:
+            self._subscriber_loops[q] = asyncio.get_running_loop()
+        except RuntimeError:
+            pass
         return q
 
     def unsubscribe(self, q: asyncio.Queue) -> None:
         self._subscribers.discard(q)
+        self._subscriber_loops.pop(q, None)
 
     def _append_to_file(self, event: Dict[str, Any]) -> None:
         try:
@@ -100,27 +106,35 @@ class EventBus:
         except Exception as e:
             logger.warning("Could not append event to log file %s: %s", self.log_path, e)
 
+    def _broadcast(self, msg: Dict[str, Any]) -> None:
+        try:
+            current_loop: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+        for q in list(self._subscribers):
+            target_loop = self._subscriber_loops.get(q)
+            try:
+                if target_loop is not None and target_loop is not current_loop and not target_loop.is_closed():
+                    target_loop.call_soon_threadsafe(q.put_nowait, msg)
+                else:
+                    q.put_nowait(msg)
+            except Exception:
+                pass
+
     def publish(self, event: Dict[str, Any]) -> Dict[str, Any]:
         """Stores event in memory, appends to log file, and broadcasts to subscribers."""
         self.store.add(event)
         self._append_to_file(event)
-
-        msg = {"type": "event", "payload": event}
-        for q in list(self._subscribers):
-            try:
-                q.put_nowait(msg)
-            except Exception:
-                pass
+        self._broadcast({"type": "event", "payload": event})
         return event
 
     def publish_node(self, node_info: Dict[str, Any]) -> None:
         """Broadcasts node state change to all active subscribers."""
-        msg = {"type": "node", "payload": node_info}
-        for q in list(self._subscribers):
-            try:
-                q.put_nowait(msg)
-            except Exception:
-                pass
+        self._broadcast({"type": "node", "payload": node_info})
+
+    def publish_message(self, msg_type: str, payload: Any) -> None:
+        """Broadcasts a typed control-plane payload (e.g. arena_leaderboard) to subscribers."""
+        self._broadcast({"type": msg_type, "payload": payload})
 
 
 # Global singleton event bus instance

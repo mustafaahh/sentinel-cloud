@@ -62,6 +62,7 @@ try:
     )
     from storage_recovery import StorageRecoveryManager
     from vote_integrity import VoteIntegrityError, VoteIntegrityTracker
+    from arena import ARENA_ATTACK_TYPES, ArenaError, ArenaManager
 except ImportError:
     from app.audit import audit_logger  # type: ignore[no-redef]
     from app.auth import (  # type: ignore[no-redef]
@@ -97,6 +98,7 @@ except ImportError:
     )
     from app.storage_recovery import StorageRecoveryManager  # type: ignore[no-redef]
     from app.vote_integrity import VoteIntegrityError, VoteIntegrityTracker  # type: ignore[no-redef]
+    from app.arena import ARENA_ATTACK_TYPES, ArenaError, ArenaManager  # type: ignore[no-redef]
 
 try:
     from app.scheduler.placement import (
@@ -209,6 +211,11 @@ sla_engine = SLAEngine(
     event_adder=lambda **kw: add_event(**kw),
     event_getter=lambda: event_bus.store.get_all(),
     config=_sla_config,
+)
+arena_manager = ArenaManager(
+    p95_target_ms=_sla_config.p95_ms,
+    leaderboard_publisher=lambda payload: event_bus.publish_message("arena_leaderboard", payload),
+    ws_min_interval_s=0.1,
 )
 
 
@@ -917,6 +924,18 @@ async def autoscaler_loop():
         await asyncio.sleep(1.0)
 
 
+async def arena_canary_loop():
+    logger.info("Attack Arena canary loop started (500ms interval)")
+    while True:
+        try:
+            await arena_manager.canary_tick()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.debug("Arena canary tick error: %s", e)
+        await asyncio.sleep(arena_manager.canary.interval_s)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Controller starting up...")
@@ -930,12 +949,15 @@ async def lifespan(app: FastAPI):
     task_size = asyncio.create_task(cluster_size_check_loop())
     task_metrics = asyncio.create_task(metrics_collector_loop())
     task_autoscale = asyncio.create_task(autoscaler_loop())
+    task_canary = asyncio.create_task(arena_canary_loop())
     yield
     oom_watcher.stop()
     task_monitor.cancel()
     task_size.cancel()
     task_metrics.cancel()
     task_autoscale.cancel()
+    task_canary.cancel()
+    await arena_manager.close()
 
 
 app = FastAPI(title="Sentinel Controller", lifespan=lifespan)
@@ -1095,6 +1117,21 @@ def post_gateway_block(
             "status": http_status,
         },
     )
+    if orig_uri.startswith("/arena/attack/"):
+        player_id = request.headers.get("x-player", "").strip()
+        raw_atk = orig_uri[len("/arena/attack/"):].split("?", 1)[0].strip("/").lower()
+        arena_type = raw_atk if raw_atk in ARENA_ATTACK_TYPES else attack_type
+        if arena_type in ARENA_ATTACK_TYPES:
+            res = arena_manager.record_attempt(player_id, arena_type, blocked=True)
+            if res.get("fairness_limited"):
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "error": "fairness_limit_exceeded",
+                        "detail": "Arena fairness limit of 50 attempts/sec per player exceeded",
+                        "fairness_limited": True,
+                    },
+                )
     detail = (
         "Gateway client_max_body_size 64k exceeded"
         if http_status == 413
@@ -1877,6 +1914,62 @@ async def get_vote_integrity(
     try:
         return await vote_tracker.get_integrity(poll, settled=settled)
     except VoteIntegrityError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+# ---------------------------------------------------------------------------
+# Attack Arena Endpoints (P33)
+# ---------------------------------------------------------------------------
+class ArenaJoinBody(BaseModel):
+    handle: str
+
+
+class ArenaAttemptBody(BaseModel):
+    player_id: Optional[str] = None
+    attack_type: str
+    blocked: bool = True
+
+
+@app.post("/api/arena/join")
+def post_arena_join(body: ArenaJoinBody):
+    """Public endpoint to join the Attack Arena with a handle and get a player_id."""
+    try:
+        return arena_manager.join(body.handle)
+    except ArenaError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@app.get("/api/arena/leaderboard")
+def get_arena_leaderboard(limit: int = Query(default=10, ge=1, le=50)):
+    """Return top Attack Arena players ordered by score."""
+    return arena_manager.get_leaderboard(limit=limit)
+
+
+@app.get("/api/arena/status")
+def get_arena_status(player_id: Optional[str] = Query(default=None)):
+    """Return Attack Arena blocked percentage, real-user p95, availability, and site status."""
+    return arena_manager.get_status(player_id=player_id)
+
+
+@app.post("/api/arena/reset")
+def post_arena_reset(_user: AuthUser = Depends(require_operator)):
+    """Reset Attack Arena players and metrics."""
+    return arena_manager.reset()
+
+
+@app.post("/internal/arena/attempt")
+def post_internal_arena_attempt(
+    body: ArenaAttemptBody,
+    _user: AuthUser = Depends(require_operator),
+):
+    """Internal endpoint called by API nodes to record arena attack attempts with fairness limit."""
+    try:
+        return arena_manager.record_attempt(
+            body.player_id,
+            body.attack_type,
+            blocked=body.blocked,
+        )
+    except ArenaError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
 

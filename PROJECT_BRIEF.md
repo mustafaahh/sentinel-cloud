@@ -22,7 +22,7 @@ controller/app/ (the manager, hosting.py)
 storage/app/ (replicated key-value node, 3 copies) 
 fs_master/app/, fs_chunk/app/ (Sentinel FS) 
 batch_master/app/, batch_worker/app/ (MapReduce) 
-sites/ (hello, portfolio, countdown, vote sample websites for hosting) 
+sites/ (hello, portfolio, countdown, vote, arena sample websites for hosting) 
 dashboard/ (React app) 
 tools/ (loadgen, attack scripts, seed_check, chaos helpers, vote_bots) 
 tests/ (unit, integration, chaos) 
@@ -62,6 +62,7 @@ API service (port 8000):
 - GET /cache/stats -> per-node cache stats (node, enabled, ttl_s, hits, misses, bypass, hit_ratio, hit_ratio_pct, redis_up)
 - POST /vote body {poll, option, voter, vote_id} -> idempotent quorum vote under vote:<poll>:<vote_id> returning status, duplicate, poll, option, voter, vote_id, key, acks, nodes_answered, quorum_met, served_by (503 if quorum not met)
 - GET /poll/{poll}/results -> poll, question, options, counts, total, acks, nodes_answered, quorum_met, stale, served_by (cached 1s in Redis with X-Cache header; 503 if quorum not met)
+- GET/POST /arena/attack/{type} -> Attack Arena endpoint for flood, bruteforce, oversize, and injection going through existing defences (X-Player header, 50/s per-player fairness limit)
 Controller (port 9000): 
 - GET /api/nodes, GET /api/nodes/{name}, POST /api/nodes/{name}/kill 
 - GET /events?limit=100, POST /api/events/ingest, WebSocket /ws (pushes every event and node change) 
@@ -109,6 +110,11 @@ Controller (port 9000):
 - POST /api/vote/finished body: {poll, vote_id?} -> mark vote retry attempts finished (public)
 - POST /api/vote/reset?poll= -> reset recorded vote intents and duplicate counters (operator)
 - GET /api/vote/integrity?poll= -> intended, stored, lost, duplicates_rejected, pending, and storage_nodes_answered (viewer)
+- POST /api/arena/join body: {handle} -> register arena player in memory and return player_id (public)
+- GET /api/arena/leaderboard?limit=10 -> top arena players ordered by score (1/blocked + 10/s p95 above target) (public)
+- GET /api/arena/status -> blocked_pct, real_user_p95_ms (500ms background canary), availability_pct during attacks, and site_status (holding / under pressure) (public)
+- POST /api/arena/reset -> reset in-memory arena players, stats, and canary history (operator)
+- POST /internal/arena/attempt body: {player_id?, attack_type, blocked} -> internal attempt counter enforcing 50/s per-player fairness limit (operator)
 - Control-plane roles (JWT via Authorization: Bearer or WebSocket /ws?token=):
   - public: GET /health, POST /api/auth/login, public status endpoint
   - viewer: every GET endpoint (except /api/audit) and WebSocket /ws
@@ -126,6 +132,7 @@ Storage node (port 7000):
   - On connect: {type: 'snapshot', payload: {nodes: [...], events: [...] (last 50)}}
   - Live stream: {type: 'event', payload: Event} on every event
   - Live stream: {type: 'node', payload: NodeInfo} on every node state change
+  - Live stream: {type: 'arena_leaderboard', payload: {leaderboard: [...], total_players, site_status}} on arena leaderboard updates
   - Heartbeat: {type: 'ping'} every 15 seconds
 FS Master (port 7100):
 - GET /health -> status, service, files_count, alive_servers, dead_servers, replayed_ops
