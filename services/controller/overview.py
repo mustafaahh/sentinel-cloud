@@ -30,6 +30,7 @@ def compute_open_incidents(
     partition_active: bool = False,
     sla_status: str = "ok",
     now: Optional[float] = None,
+    acknowledged_ids: Optional[set[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Derive unresolved warning and critical incidents from the event stream."""
     ref_now = float(now if now is not None else datetime.now(timezone.utc).timestamp())
@@ -135,7 +136,12 @@ def compute_open_incidents(
             if healthy_storage >= 2:
                 open_map.pop(key, None)
 
-    incidents = list(open_map.values())
+    ack_set = acknowledged_ids or set()
+    incidents = [
+        evt
+        for evt in open_map.values()
+        if str(evt.get("id") or "") not in ack_set
+    ]
     incidents.sort(key=lambda e: str(e.get("ts") or e.get("time") or ""), reverse=True)
     return incidents
 
@@ -305,6 +311,8 @@ async def build_overview(
     fs_cluster_fetcher: Optional[Callable[[], Awaitable[Dict[str, Any]]]] = None,
     storage_overview_fetcher: Optional[Callable[[], Awaitable[Dict[str, Any]]]] = None,
     batch_jobs_fetcher: Optional[Callable[[], Awaitable[Dict[str, Any]]]] = None,
+    cache_node: Optional[Dict[str, Any]] = None,
+    acknowledged_ids: Optional[set[str]] = None,
 ) -> Dict[str, Any]:
     """Assemble live cluster overview payload for GET /api/overview."""
     node_snapshot = dict(nodes)
@@ -348,6 +356,7 @@ async def build_overview(
         nodes=node_snapshot,
         partition_active=bool(part_state.get("active")),
         sla_status=sla_status,
+        acknowledged_ids=acknowledged_ids,
     )
     crit_count = sum(1 for i in open_incidents if str(i.get("severity", "")).lower() == "critical")
     warn_count = sum(1 for i in open_incidents if str(i.get("severity", "")).lower() == "warning")
@@ -391,6 +400,7 @@ async def build_overview(
         "warning_incidents_count": warn_count,
         "health_bars": health_bars,
         "zones": zones,
+        "cache_node": cache_node,
         "active_faults": active_faults,
         "active_faults_count": len(active_faults),
     }

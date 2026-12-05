@@ -15,8 +15,8 @@ const ALLOW_SIMULATION = process.env.ALLOW_SIMULATION === '1';
 
 const ROUTES = [
   { id: 'control', title: 'Control Center' },
-  { id: 'storage', title: 'Storage Lab' },
-  { id: 'filesystem', title: 'File System' },
+  { id: 'storage', title: 'Intelligent Storage Command Center' },
+  { id: 'filesystem', title: 'Distributed File System' },
   { id: 'jobs', title: 'Batch Jobs' },
   { id: 'scheduler', title: 'Scheduler Lab' },
   { id: 'tenants', title: 'SLA & Tenants' },
@@ -131,6 +131,12 @@ async function main() {
         await protoPage.waitForTimeout(200);
         await protoPage.screenshot({ path: path.join(SCREENS_DIR, `prototype-control-${vp.label}.png`) });
       }
+      await protoPage.setViewportSize({ width: 1440, height: 900 });
+      for (const pageId of ['storage', 'filesystem']) {
+        await protoPage.click(`.nav-btn[data-page="${pageId}"]`);
+        await protoPage.waitForTimeout(250);
+        await protoPage.screenshot({ path: path.join(SCREENS_DIR, `prototype-${pageId}-1440.png`) });
+      }
       await protoCtx.close();
     }
 
@@ -192,12 +198,15 @@ async function main() {
         await page.waitForFunction(
           (expectedTitle) => {
             const h1 = document.querySelector('.module-hero h1');
-            return h1 && h1.textContent?.trim() === expectedTitle;
+            if (!h1 || h1.textContent?.trim() !== expectedTitle) return false;
+            const refreshBtn = document.querySelector('.module-hero .secondary-btn');
+            if (refreshBtn && refreshBtn.textContent?.includes('Refreshing')) return false;
+            return true;
           },
           route.title,
-          { timeout: 5000 }
+          { timeout: 10000 }
         );
-        await page.waitForTimeout(160);
+        await page.waitForTimeout(260);
 
         const errs = await checkOverflowAndShell(page, route.id, vp);
         for (const e of errs) {
@@ -207,8 +216,80 @@ async function main() {
       }
     }
 
-    // Interactive checks: AI drawer (all 4 topics + provenance), SearchOverlay, Light theme, Viewer RBAC
+    // Interactive checks: Control Center modals/drawer, Storage & FS checks, AI drawer, SearchOverlay, Light theme, Viewer RBAC
     await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(() => {
+      window.location.hash = '#/control';
+    });
+    await page.waitForTimeout(300);
+
+    // Control Center: topology canvas & node drawer & global map & incident command
+    const canvasSize = await page.evaluate(() => {
+      const c = document.getElementById('infraCanvas');
+      return c ? { w: c.clientWidth, h: c.clientHeight } : null;
+    });
+    if (!canvasSize || canvasSize.w < 200 || canvasSize.h < 200) {
+      overflowFailures.push(`Topology canvas unexpectedly small: ${JSON.stringify(canvasSize)}`);
+    }
+
+    await page.click('#goGlobal');
+    await page.waitForSelector('.world-map', { timeout: 5000 });
+    await page.screenshot({ path: path.join(SCREENS_DIR, 'control-1440-globalmap.png') });
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+
+    await page.click('table[aria-label="8 busiest managed nodes"] tbody tr:first-child');
+    await page.waitForSelector('.drawer.open', { timeout: 5000 });
+    await page.waitForTimeout(380);
+    await page.screenshot({ path: path.join(SCREENS_DIR, 'control-1440-nodedrawer.png') });
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+
+    await page.click('#alertsBtn');
+    await page.waitForSelector('.modal-backdrop.open', { timeout: 5000 });
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+
+    await page.click('button:has-text("Incident command")');
+    await page.waitForSelector('.chaos-btn-grid', { timeout: 5000 });
+    await page.screenshot({ path: path.join(SCREENS_DIR, 'control-1440-incident.png') });
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+
+    // Storage Lab checks
+    await page.evaluate(() => {
+      window.location.hash = '#/storage';
+    });
+    await page.waitForSelector('.replica-card', { timeout: 5000 });
+    await page.waitForTimeout(350);
+    const replicaCount = await page.locator('.replica-card').count();
+    if (replicaCount !== 3) {
+      overflowFailures.push(`Expected 3 replica cards on Storage Lab, found ${replicaCount}`);
+    }
+    const storageHasRule = await page.locator('text=R + W > 3').count();
+    if (storageHasRule === 0) {
+      overflowFailures.push('Storage Lab missing live R + W > 3 rule label');
+    }
+    await page.fill('input[aria-label="Test write key"]', 'p36_ui_probe');
+    await page.fill('input[aria-label="Test write value"]', 'ok-36');
+    await page.click('button:has-text("Execute test write")');
+    await page.waitForSelector('text=QUORUM MET', { timeout: 8000 });
+    await page.click('button:has-text("Execute test read")');
+    await page.waitForSelector('text=stale: false', { timeout: 8000 });
+    await page.screenshot({ path: path.join(SCREENS_DIR, 'storage-1440-full.png'), fullPage: true });
+
+    // File System checks
+    await page.evaluate(() => {
+      window.location.hash = '#/filesystem';
+    });
+    await page.waitForSelector('.chunk-server-card', { timeout: 5000 });
+    await page.waitForTimeout(350);
+    const chunkSrvCount = await page.locator('.chunk-server-card').count();
+    if (chunkSrvCount < 6) {
+      overflowFailures.push(`Expected 6 chunk server cards on File System, found ${chunkSrvCount}`);
+    }
+    await page.screenshot({ path: path.join(SCREENS_DIR, 'filesystem-1440-full.png'), fullPage: true });
+
     await page.evaluate(() => {
       window.location.hash = '#/control';
     });
@@ -287,6 +368,11 @@ async function main() {
     const viewerApproveBtn = await page.locator('[data-testid="recovery-approval-card"] button:has-text("Approve recovery")').count();
     if (viewerApproveBtn > 0) {
       overflowFailures.push('Recovery approve button should be hidden for viewer');
+    }
+    await page.keyboard.press('Escape');
+    const viewerIncidentBtn = await page.locator('button:has-text("Incident command")').count();
+    if (viewerIncidentBtn > 0) {
+      overflowFailures.push('Incident command button should be hidden for viewer');
     }
 
     console.log(

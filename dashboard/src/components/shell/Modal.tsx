@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 
 export interface ModalProps {
   open: boolean;
@@ -9,6 +9,15 @@ export interface ModalProps {
 }
 
 export const Modal: React.FC<ModalProps> = ({ open, onClose, eyebrow, title, children }) => {
+  useEffect(() => {
+    if (!open) return undefined;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
   return (
     <div

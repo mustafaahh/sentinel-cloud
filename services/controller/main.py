@@ -14,6 +14,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 import docker
+import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -43,28 +44,33 @@ try:
     from chunk_recovery import ChunkRecoveryManager
     from docker_manager import set_docker_client, start_api, start_chunk, start_storage
     from fs_proxy import (
+        delete_fs_file,
         download_fs_file,
         fetch_fs_cluster,
+        fetch_fs_file_detail,
         fetch_fs_files,
         parse_multipart_upload,
         upload_fs_file,
     )
     from hosting import HostingManager
     from hosting_utils import HostingError, parse_deploy_payload
+    from node_stats import collect_docker_stats_once, get_cache_node, get_node_resource_stats
     from oom_watcher import DockerOOMWatcher
     from security import LoginLockoutManager, SecurityTracker
     from sla_engine import SLAEngine, load_sla_config
     from storage_lab import (
+        execute_test_read,
         execute_test_write,
         fetch_all_storage_records,
         fetch_storage_key,
+        fetch_storage_keys,
         fetch_storage_overview,
     )
     from storage_recovery import StorageRecoveryManager
     from vote_integrity import VoteIntegrityError, VoteIntegrityTracker
     from arena import ARENA_ATTACK_TYPES, ArenaError, ArenaManager
     from assistant import ASSISTANT_TOPICS, explain_topic
-    from overview import build_overview
+    from overview import build_overview, compute_open_incidents
 except ImportError:
     from app.audit import audit_logger  # type: ignore[no-redef]
     from app.auth import (  # type: ignore[no-redef]
@@ -82,27 +88,32 @@ except ImportError:
     from app.chunk_recovery import ChunkRecoveryManager  # type: ignore[no-redef]
     from app.docker_manager import set_docker_client, start_api, start_chunk, start_storage  # type: ignore[no-redef]
     from app.fs_proxy import (  # type: ignore[no-redef]
+        delete_fs_file,
         download_fs_file,
         fetch_fs_cluster,
+        fetch_fs_file_detail,
         fetch_fs_files,
         parse_multipart_upload,
         upload_fs_file,
     )
     from app.hosting import HostingError, HostingManager, parse_deploy_payload  # type: ignore[no-redef]
+    from app.node_stats import collect_docker_stats_once, get_cache_node, get_node_resource_stats  # type: ignore[no-redef]
     from app.oom_watcher import DockerOOMWatcher  # type: ignore[no-redef]
     from app.security import LoginLockoutManager, SecurityTracker  # type: ignore[no-redef]
     from app.sla_engine import SLAEngine, load_sla_config  # type: ignore[no-redef]
     from app.storage_lab import (  # type: ignore[no-redef]
+        execute_test_read,
         execute_test_write,
         fetch_all_storage_records,
         fetch_storage_key,
+        fetch_storage_keys,
         fetch_storage_overview,
     )
     from app.storage_recovery import StorageRecoveryManager  # type: ignore[no-redef]
     from app.vote_integrity import VoteIntegrityError, VoteIntegrityTracker  # type: ignore[no-redef]
     from app.arena import ARENA_ATTACK_TYPES, ArenaError, ArenaManager  # type: ignore[no-redef]
     from app.assistant import ASSISTANT_TOPICS, explain_topic  # type: ignore[no-redef]
-    from app.overview import build_overview  # type: ignore[no-redef]
+    from app.overview import build_overview, compute_open_incidents  # type: ignore[no-redef]
 
 try:
     from app.scheduler.placement import (
@@ -179,6 +190,7 @@ max_known_node_index = 3
 login_lockout = LoginLockoutManager(max_failures=5, lockout_seconds=60.0)
 security_tracker = SecurityTracker(max_events=20)
 vote_tracker = VoteIntegrityTracker()
+_acknowledged_incidents: set[str] = set()
 
 
 def _handle_oom_killed(container_name: str, payload: dict[str, Any]) -> None:
@@ -278,6 +290,9 @@ def node_to_dict(n: NodeState) -> dict:
     }
     if n.app_name is not None:
         payload["app"] = n.app_name
+    stats = get_node_resource_stats(n.name)
+    if stats:
+        payload.update(stats)
     return payload
 
 
@@ -940,6 +955,18 @@ async def arena_canary_loop():
         await asyncio.sleep(arena_manager.canary.interval_s)
 
 
+async def node_stats_loop():
+    logger.info("Docker node stats loop started (5s interval)")
+    while True:
+        try:
+            await collect_docker_stats_once(docker_client)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.debug("Node stats collection error: %s", e)
+        await asyncio.sleep(5.0)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Controller starting up...")
@@ -954,6 +981,7 @@ async def lifespan(app: FastAPI):
     task_metrics = asyncio.create_task(metrics_collector_loop())
     task_autoscale = asyncio.create_task(autoscaler_loop())
     task_canary = asyncio.create_task(arena_canary_loop())
+    task_stats = asyncio.create_task(node_stats_loop())
     yield
     oom_watcher.stop()
     task_monitor.cancel()
@@ -961,6 +989,7 @@ async def lifespan(app: FastAPI):
     task_metrics.cancel()
     task_autoscale.cancel()
     task_canary.cancel()
+    task_stats.cancel()
     await arena_manager.close()
 
 
@@ -1202,6 +1231,41 @@ def post_event(evt: EventCreate, _user: AuthUser = Depends(require_operator)):
     return event
 
 
+class AcknowledgeBody(BaseModel):
+    event_id: Optional[str] = None
+    all: bool = False
+
+
+@app.post("/api/events/acknowledge")
+def post_acknowledge_incidents(
+    body: AcknowledgeBody,
+    _user: AuthUser = Depends(require_operator),
+):
+    if body.all:
+        part_state = get_partition()
+        sla_status = str(sla_engine.get_status().get("status", "ok"))
+        open_inc = compute_open_incidents(
+            event_bus.store.get_all(),
+            nodes=nodes,
+            partition_active=bool(part_state.get("active")),
+            sla_status=sla_status,
+            acknowledged_ids=_acknowledged_incidents,
+        )
+        added = []
+        for inc in open_inc:
+            eid = str(inc.get("id") or "")
+            if eid:
+                _acknowledged_incidents.add(eid)
+                added.append(eid)
+        return {"status": "acknowledged", "acknowledged_ids": added, "count": len(added)}
+
+    eid = (body.event_id or "").strip()
+    if not eid:
+        raise HTTPException(status_code=422, detail="event_id or all=true is required")
+    _acknowledged_incidents.add(eid)
+    return {"status": "acknowledged", "acknowledged_ids": [eid], "count": 1}
+
+
 def _proxy_auth(request: Request) -> AuthUser:
     user = get_current_user(request)
     if request.method.upper() == "GET":
@@ -1272,6 +1336,38 @@ async def post_chaos(action: str, request: Request, _user: AuthUser = Depends(re
 @app.get("/chaos/active")
 def get_chaos_active(_user: AuthUser = Depends(require_viewer)):
     return chaos_engine.get_active()
+
+
+@app.post("/api/demo/reset")
+async def post_demo_reset(_user: AuthUser = Depends(require_operator)):
+    await chaos_engine.apply("recover_all", {})
+    restarted: list[str] = []
+    if docker_client:
+        try:
+            containers = await asyncio.to_thread(docker_client.containers.list, all=True)
+            for c in containers:
+                c_name = str(getattr(c, "name", "") or "")
+                labels = getattr(c, "labels", None) or {}
+                if (labels.get("sentinel.managed") == "true" or c_name == "redis") and getattr(c, "status", "") != "running":
+                    try:
+                        await asyncio.to_thread(c.start)
+                        restarted.append(c_name)
+                    except Exception:
+                        pass
+        except Exception as exc:
+            logger.warning("Demo reset container start sweep failed: %s", exc)
+    _acknowledged_incidents.clear()
+    await checker.reset()
+    await vote_tracker.reset()
+    arena_manager.reset()
+    add_event(
+        event_type="demo_reset",
+        node="controller",
+        message="Cluster faults, partitions, alerts, and lab counters reset to baseline",
+        severity="info",
+        data={"restarted": restarted},
+    )
+    return {"status": "ok", "restarted": restarted}
 
 
 @app.get("/api/metrics/summary")
@@ -1710,6 +1806,27 @@ async def post_storage_test_write(
     return JSONResponse(status_code=status_code, content=content)
 
 
+@app.get("/api/storage/test-read")
+@app.get("/storage/test-read")
+async def get_storage_test_read(
+    key: str = Query(..., min_length=1),
+    _user: AuthUser = Depends(require_viewer),
+):
+    api_names = [
+        n.name for n in nodes.values() if n.name.startswith("api-") and n.state == "healthy"
+    ] or ["api-1", "api-2", "api-3"]
+    result = await execute_test_read(key, api_names)
+    status_code = int(result.get("status_code", 503))
+    content = result.get("data") if "data" in result else {"error": result.get("error", "read_failed")}
+    return JSONResponse(status_code=status_code, content=content)
+
+
+@app.get("/api/storage/keys")
+@app.get("/storage/keys")
+async def get_storage_keys(_user: AuthUser = Depends(require_viewer)):
+    return await fetch_storage_keys()
+
+
 # ---------------------------------------------------------------------------
 # Sentinel FS Proxy Endpoints (P22)
 # ---------------------------------------------------------------------------
@@ -1727,6 +1844,76 @@ async def get_fs_files(_user: AuthUser = Depends(require_viewer)):
         return await fetch_fs_files()
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"FS Master error: {exc}") from exc
+
+
+@app.get("/api/fs/files/{name:path}")
+async def get_fs_file_detail(name: str, _user: AuthUser = Depends(require_viewer)):
+    try:
+        return await fetch_fs_file_detail(name)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            raise HTTPException(status_code=404, detail=f"File '{name}' not found") from exc
+        raise HTTPException(status_code=502, detail=f"FS Master error: {exc}") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"FS Master error: {exc}") from exc
+
+
+@app.delete("/api/fs/files/{name:path}")
+async def delete_fs_file_endpoint(name: str, _user: AuthUser = Depends(require_operator)):
+    try:
+        return await delete_fs_file(name)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            raise HTTPException(status_code=404, detail=f"File '{name}' not found") from exc
+        raise HTTPException(status_code=502, detail=f"FS Master error: {exc}") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"FS Master error: {exc}") from exc
+
+
+@app.post("/api/fs/restart-servers")
+async def post_fs_restart_servers(_user: AuthUser = Depends(require_operator)):
+    restarted: list[str] = []
+    if docker_client:
+        chunk_nodes = [n for n in nodes.values() if n.role == "chunk"]
+        for n in chunk_nodes:
+            try:
+                c = await asyncio.to_thread(docker_client.containers.get, n.name)
+                if getattr(c, "status", "") != "running":
+                    await asyncio.to_thread(c.start)
+                    restarted.append(n.name)
+            except Exception:
+                try:
+                    await asyncio.to_thread(start_chunk, n.name, n.zone, docker_client=docker_client)
+                    restarted.append(n.name)
+                except Exception as exc:
+                    logger.warning("Failed to restart chunk server %s: %s", n.name, exc)
+        # Also check any stopped chunk containers directly in Docker
+        try:
+            all_containers = await asyncio.to_thread(
+                docker_client.containers.list,
+                all=True,
+                filters={"label": "sentinel.role=chunk"},
+            )
+            for c in all_containers:
+                cname = str(getattr(c, "name", "") or "")
+                if getattr(c, "status", "") != "running" and cname not in restarted:
+                    await asyncio.to_thread(c.start)
+                    restarted.append(cname)
+        except Exception:
+            pass
+    for cname in restarted:
+        if cname in nodes:
+            nodes[cname].state = "starting"
+            nodes[cname].consecutive_failures = 0
+            notify_node_changed(nodes[cname])
+    add_event(
+        event_type="chunk_servers_restarted",
+        node="fs-master",
+        message=f"Chunk server restart triggered ({len(restarted)} restarted)",
+        severity="info",
+        data={"restarted": restarted},
+    )
+    return {"status": "ok", "restarted": restarted}
 
 
 @app.post("/api/fs/upload")
@@ -1991,6 +2178,8 @@ async def _build_live_overview() -> Dict[str, Any]:
         partition_getter=get_partition,
         fs_cluster_fetcher=fetch_fs_cluster,
         storage_overview_fetcher=fetch_storage_overview,
+        cache_node=get_cache_node(),
+        acknowledged_ids=_acknowledged_incidents,
     )
 
 

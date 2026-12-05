@@ -1,24 +1,46 @@
 import type {
   AssistantResponse,
   AssistantTopic,
+  CheckerReport,
+  FsClusterResponse,
+  FsFileDetail,
+  FsFileSummary,
   MetricsSummary,
   NodeInfo,
   OverviewData,
+  PartitionState,
   SentinelEvent,
   SlaSnapshot,
+  StorageConfig,
+  StorageKeyDetailResponse,
+  StorageKeysListResponse,
+  StorageOverviewResponse,
 } from '../types/sentinel.js';
 
 export const SAMPLE_NODES: NodeInfo[] = [
-  { name: 'api-1', role: 'api', zone: 'zone-a', state: 'healthy', last_latency_ms: 8.4, consecutive_failures: 0 },
-  { name: 'api-2', role: 'api', zone: 'zone-b', state: 'healthy', last_latency_ms: 9.1, consecutive_failures: 0 },
-  { name: 'api-3', role: 'api', zone: 'zone-c', state: 'healthy', last_latency_ms: 10.2, consecutive_failures: 0 },
-  { name: 'storage-1', role: 'storage', zone: 'zone-a', state: 'healthy', last_latency_ms: 4.1, consecutive_failures: 0 },
-  { name: 'storage-2', role: 'storage', zone: 'zone-b', state: 'healthy', last_latency_ms: 4.8, consecutive_failures: 0 },
-  { name: 'storage-3', role: 'storage', zone: 'zone-c', state: 'healthy', last_latency_ms: 5.2, consecutive_failures: 0 },
-  { name: 'chunk-1', role: 'chunk', zone: 'zone-a', state: 'healthy', last_latency_ms: 3.1, consecutive_failures: 0 },
-  { name: 'chunk-2', role: 'chunk', zone: 'zone-b', state: 'healthy', last_latency_ms: 3.5, consecutive_failures: 0 },
-  { name: 'worker-1', role: 'worker', zone: 'zone-a', state: 'healthy', last_latency_ms: 5.9, consecutive_failures: 0 },
+  { name: 'api-1', role: 'api', zone: 'zone-a', state: 'healthy', last_latency_ms: 8.4, consecutive_failures: 0, cpu_percent: 32.1, memory_mb: 58.4, memory_limit_mb: 256, memory_pct: 22.8 },
+  { name: 'api-2', role: 'api', zone: 'zone-b', state: 'healthy', last_latency_ms: 9.1, consecutive_failures: 0, cpu_percent: 36.8, memory_mb: 59.1, memory_limit_mb: 256, memory_pct: 23.1 },
+  { name: 'api-3', role: 'api', zone: 'zone-c', state: 'healthy', last_latency_ms: 10.2, consecutive_failures: 0, cpu_percent: 29.4, memory_mb: 56.2, memory_limit_mb: 256, memory_pct: 22.0 },
+  { name: 'storage-1', role: 'storage', zone: 'zone-a', state: 'healthy', last_latency_ms: 4.1, consecutive_failures: 0, cpu_percent: 8.2, memory_mb: 44.9, memory_limit_mb: 128, memory_pct: 35.1 },
+  { name: 'storage-2', role: 'storage', zone: 'zone-b', state: 'healthy', last_latency_ms: 4.8, consecutive_failures: 0, cpu_percent: 7.4, memory_mb: 46.1, memory_limit_mb: 128, memory_pct: 36.0 },
+  { name: 'storage-3', role: 'storage', zone: 'zone-c', state: 'healthy', last_latency_ms: 5.2, consecutive_failures: 0, cpu_percent: 7.9, memory_mb: 41.2, memory_limit_mb: 128, memory_pct: 32.2 },
+  { name: 'chunk-1', role: 'chunk', zone: 'zone-a', state: 'healthy', last_latency_ms: 3.1, consecutive_failures: 0, cpu_percent: 4.3, memory_mb: 43.3, memory_limit_mb: 128, memory_pct: 33.8 },
+  { name: 'chunk-2', role: 'chunk', zone: 'zone-b', state: 'healthy', last_latency_ms: 3.5, consecutive_failures: 0, cpu_percent: 4.1, memory_mb: 42.8, memory_limit_mb: 128, memory_pct: 33.4 },
+  { name: 'worker-1', role: 'worker', zone: 'zone-a', state: 'healthy', last_latency_ms: 5.9, consecutive_failures: 0, cpu_percent: 11.5, memory_mb: 47.7, memory_limit_mb: 128, memory_pct: 37.3 },
 ];
+
+export const SAMPLE_CACHE_NODE: NodeInfo = {
+  name: 'redis',
+  role: 'cache',
+  zone: 'zone-a',
+  state: 'healthy',
+  last_latency_ms: 1.2,
+  consecutive_failures: 0,
+  cpu_percent: 2.4,
+  memory_mb: 6.4,
+  memory_limit_mb: 64,
+  memory_pct: 10.0,
+};
 
 export const SAMPLE_EVENTS: SentinelEvent[] = [
   {
@@ -118,8 +140,133 @@ export const SAMPLE_OVERVIEW: OverviewData = {
     { zone: 'zone-b', total: 3, healthy: 3, suspect: 0, failed: 0, avg_latency_ms: 5.8, status: 'operational' },
     { zone: 'zone-c', total: 2, healthy: 2, suspect: 0, failed: 0, avg_latency_ms: 7.7, status: 'operational' },
   ],
+  cache_node: SAMPLE_CACHE_NODE,
   active_faults: [],
   active_faults_count: 0,
+};
+
+export const SAMPLE_PARTITION: PartitionState = {
+  active: false,
+  groups: [],
+  seconds_remaining: 0,
+};
+
+export const SAMPLE_STORAGE_OVERVIEW: StorageOverviewResponse = {
+  nodes: {
+    'storage-1': { node: 'storage-1', state: 'healthy', key_count: 24, stats: { key_count: 24, writes: 48, ignored_writes: 0, syncs: 12, keys_pulled: 4, keys_pushed: 3 } },
+    'storage-2': { node: 'storage-2', state: 'healthy', key_count: 24, stats: { key_count: 24, writes: 48, ignored_writes: 0, syncs: 12, keys_pulled: 3, keys_pushed: 4 } },
+    'storage-3': { node: 'storage-3', state: 'healthy', key_count: 24, stats: { key_count: 24, writes: 48, ignored_writes: 0, syncs: 11, keys_pulled: 2, keys_pushed: 2 } },
+  },
+  healthy_nodes: 3,
+  total_nodes: 3,
+  total_keys: 24,
+  total_writes: 144,
+  total_syncs: 35,
+  replication_health_pct: 100.0,
+};
+
+export const SAMPLE_STORAGE_CONFIG: StorageConfig = {
+  n: 3,
+  w: 2,
+  r: 2,
+  mode: 'strong',
+};
+
+export const SAMPLE_STORAGE_KEYS: StorageKeysListResponse = {
+  keys: [
+    { key: 'gold:demo', nodes: ['storage-1', 'storage-2', 'storage-3'], version: { 'api-1': 2 }, ts: Date.now() / 1000 - 40 },
+    { key: 'gold:session-alpha', nodes: ['storage-1', 'storage-2', 'storage-3'], version: { 'api-2': 1 }, ts: Date.now() / 1000 - 120 },
+  ],
+  count: 2,
+};
+
+export const SAMPLE_STORAGE_KEY_DETAIL: StorageKeyDetailResponse = {
+  key: 'gold:demo',
+  in_sync: true,
+  nodes: {
+    'storage-1': { exists: true, value: 'sentinel-ok', version: { 'api-1': 2 }, ts: Date.now() / 1000 - 40 },
+    'storage-2': { exists: true, value: 'sentinel-ok', version: { 'api-1': 2 }, ts: Date.now() / 1000 - 40 },
+    'storage-3': { exists: true, value: 'sentinel-ok', version: { 'api-1': 2 }, ts: Date.now() / 1000 - 40 },
+  },
+};
+
+export const SAMPLE_CHECKER_REPORT: CheckerReport = {
+  total_ops: 12,
+  puts: 6,
+  gets: 6,
+  failed_ops: 0,
+  stale_reads: 0,
+  lost_writes: 0,
+  conflicts: 0,
+  problems: [],
+};
+
+export const SAMPLE_FS_CLUSTER: FsClusterResponse = {
+  servers: [
+    { server: 'chunk-1', zone: 'zone-a', state: 'alive', used_bytes: 524288, chunk_count: 2, last_seen: Date.now() / 1000 },
+    { server: 'chunk-2', zone: 'zone-b', state: 'alive', used_bytes: 524288, chunk_count: 2, last_seen: Date.now() / 1000 },
+    { server: 'chunk-3', zone: 'zone-c', state: 'alive', used_bytes: 524288, chunk_count: 2, last_seen: Date.now() / 1000 },
+    { server: 'chunk-4', zone: 'zone-a', state: 'alive', used_bytes: 262144, chunk_count: 1, last_seen: Date.now() / 1000 },
+    { server: 'chunk-5', zone: 'zone-b', state: 'alive', used_bytes: 262144, chunk_count: 1, last_seen: Date.now() / 1000 },
+    { server: 'chunk-6', zone: 'zone-c', state: 'alive', used_bytes: 262144, chunk_count: 1, last_seen: Date.now() / 1000 },
+  ],
+  alive_count: 6,
+  dead_count: 0,
+  replication: 3,
+  chunk_size_kb: 256,
+  chunks: {
+    'datasets/telemetry.bin_chunk_0': {
+      file_name: 'datasets/telemetry.bin',
+      planned_replicas: 3,
+      alive_planned_replicas: 3,
+      actual_replicas: 3,
+      locations: ['chunk-1', 'chunk-2', 'chunk-3'],
+      actual_servers: ['chunk-1', 'chunk-2', 'chunk-3'],
+    },
+    'datasets/telemetry.bin_chunk_1': {
+      file_name: 'datasets/telemetry.bin',
+      planned_replicas: 3,
+      alive_planned_replicas: 3,
+      actual_replicas: 3,
+      locations: ['chunk-4', 'chunk-5', 'chunk-6'],
+      actual_servers: ['chunk-4', 'chunk-5', 'chunk-6'],
+    },
+  },
+  chunk_replica_counts: {
+    'datasets/telemetry.bin_chunk_0': 3,
+    'datasets/telemetry.bin_chunk_1': 3,
+  },
+  under_replicated_count: 0,
+  under_replicated_chunks: [],
+};
+
+export const SAMPLE_FS_FILES: FsFileSummary[] = [
+  {
+    name: 'datasets/telemetry.bin',
+    size_bytes: 524288,
+    chunk_size_bytes: 262144,
+    chunk_count: 2,
+    status: 'complete',
+    created_at: Date.now() / 1000 - 300,
+    committed_at: Date.now() / 1000 - 299,
+  },
+  {
+    name: 'readme.txt',
+    size_bytes: 4096,
+    chunk_size_bytes: 262144,
+    chunk_count: 1,
+    status: 'complete',
+    created_at: Date.now() / 1000 - 600,
+    committed_at: Date.now() / 1000 - 599,
+  },
+];
+
+export const SAMPLE_FS_FILE_DETAIL: FsFileDetail = {
+  ...SAMPLE_FS_FILES[0],
+  chunks: [
+    { chunk_id: 'datasets/telemetry.bin_chunk_0', index: 0, size_bytes: 262144, sha256: 'e3b0c44298fc1c149afbf4c8996fb924', locations: ['chunk-1', 'chunk-2', 'chunk-3'] },
+    { chunk_id: 'datasets/telemetry.bin_chunk_1', index: 1, size_bytes: 262144, sha256: '8f434346648f6b96df89dda901c5176b', locations: ['chunk-4', 'chunk-5', 'chunk-6'] },
+  ],
 };
 
 export function sampleAssistantExplain(topic: AssistantTopic): AssistantResponse {

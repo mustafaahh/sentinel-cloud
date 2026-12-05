@@ -73,7 +73,23 @@ async def fetch_storage_overview(nodes: Optional[List[str]] = None) -> Dict[str,
     async with httpx.AsyncClient(timeout=httpx.Timeout(2.0, connect=0.5)) as client:
         infos = await asyncio.gather(*(_one(n, client) for n in target_nodes))
 
-    return {"nodes": {info["node"]: info for info in infos}}
+    nodes_map = {info["node"]: info for info in infos}
+    healthy_nodes = sum(1 for i in infos if i.get("state") == "healthy")
+    total_nodes = len(infos)
+    total_keys = max((int(i.get("key_count", 0) or 0) for i in infos), default=0)
+    total_writes = sum(int((i.get("stats") or {}).get("writes", 0) or 0) for i in infos)
+    total_syncs = sum(int((i.get("stats") or {}).get("syncs", 0) or 0) for i in infos)
+    replication_health_pct = round((healthy_nodes / total_nodes) * 100.0, 1) if total_nodes else 0.0
+
+    return {
+        "nodes": nodes_map,
+        "healthy_nodes": healthy_nodes,
+        "total_nodes": total_nodes,
+        "total_keys": total_keys,
+        "total_writes": total_writes,
+        "total_syncs": total_syncs,
+        "replication_health_pct": replication_health_pct,
+    }
 
 
 async def fetch_storage_key(key: str, nodes: Optional[List[str]] = None) -> Dict[str, Any]:
@@ -148,7 +164,7 @@ async def fetch_all_storage_records(nodes: Optional[List[str]] = None) -> Dict[s
         try:
             after_key = None
             while True:
-                params: Dict[str, Any] = {"limit": 100}
+                params: Dict[str, Any] = {"limit": 1000, "include_values": "true"}
                 if after_key is not None:
                     params["after_key"] = after_key
                 resp = await client.get(_node_url(node, "/store"), params=params)
@@ -158,17 +174,27 @@ async def fetch_all_storage_records(nodes: Optional[List[str]] = None) -> Dict[s
                 if not keys_list:
                     break
 
-                async def _fetch_val(item: Dict[str, Any]) -> None:
+                missing_value_items: List[Dict[str, Any]] = []
+                for item in keys_list:
                     k = item["key"]
-                    k_encoded = quote(k, safe="")
-                    r_resp = await client.get(_node_url(node, f"/store/{k_encoded}"))
-                    if r_resp.status_code == 200:
-                        recs[k] = r_resp.json()
-                    else:
+                    if "value" in item:
                         recs[k] = item
+                    else:
+                        missing_value_items.append(item)
 
-                await asyncio.gather(*(_fetch_val(item) for item in keys_list))
-                if len(keys_list) < 100:
+                if missing_value_items:
+                    async def _fetch_val(item: Dict[str, Any]) -> None:
+                        k = item["key"]
+                        k_encoded = quote(k, safe="")
+                        r_resp = await client.get(_node_url(node, f"/store/{k_encoded}"))
+                        if r_resp.status_code == 200:
+                            recs[k] = r_resp.json()
+                        else:
+                            recs[k] = item
+
+                    await asyncio.gather(*(_fetch_val(item) for item in missing_value_items))
+
+                if len(keys_list) < 1000:
                     break
                 after_key = keys_list[-1]["key"]
         except Exception as exc:
@@ -180,13 +206,8 @@ async def fetch_all_storage_records(nodes: Optional[List[str]] = None) -> Dict[s
     return dict(pairs)
 
 
-async def execute_test_write(
-    key: str,
-    value: str,
-    candidate_api_nodes: Optional[List[str]] = None,
-    tenant: str = "gold",
-) -> Dict[str, Any]:
-    """Execute a test write by calling an API node's /kv/{key} endpoint."""
+def _resolve_tenant_and_key(key: str, default_tenant: str = "gold") -> tuple[str, str, Dict[str, str]]:
+    """Normalize optional '<tenant>:<key>' prefix and resolve matching X-API-Key header."""
     from pathlib import Path
     import sys
 
@@ -197,18 +218,40 @@ async def execute_test_write(
         if os.path.isdir(p) and p not in sys.path:
             sys.path.insert(0, p)
 
-    headers: Dict[str, str] = {}
+    tenant = default_tenant
+    clean_key = key.strip()
+    keys: Dict[str, str] = {}
     try:
         from sentinel_common.config import get_tenant_api_keys
-        keys = get_tenant_api_keys()
-        api_key = keys.get(tenant) or next(iter(keys.values()), "")
-        if api_key:
-            headers["X-API-Key"] = api_key
+        keys = get_tenant_api_keys() or {}
     except Exception:
-        headers["X-API-Key"] = "sentinel-gold-key"
+        keys = {}
 
+    if ":" in clean_key:
+        prefix, rest = clean_key.split(":", 1)
+        if prefix in keys or prefix == default_tenant:
+            tenant = prefix
+            clean_key = rest
+
+    api_key = keys.get(tenant) or next(iter(keys.values()), "")
+    headers: Dict[str, str] = {}
+    if api_key:
+        headers["X-API-Key"] = api_key
+    elif tenant == "gold":
+        headers["X-API-Key"] = "sentinel-gold-key"
+    return tenant, clean_key, headers
+
+
+async def execute_test_write(
+    key: str,
+    value: str,
+    candidate_api_nodes: Optional[List[str]] = None,
+    tenant: str = "gold",
+) -> Dict[str, Any]:
+    """Execute a test write by calling an API node's /kv/{key} endpoint."""
+    resolved_tenant, clean_key, headers = _resolve_tenant_and_key(key, tenant)
     target_apis = candidate_api_nodes or ["api-1", "api-2", "api-3"]
-    encoded_key = quote(key, safe="")
+    encoded_key = quote(clean_key, safe="")
 
     async with httpx.AsyncClient(timeout=3.0) as client:
         # Try candidate API nodes
@@ -225,7 +268,10 @@ async def execute_test_write(
                     headers=headers,
                 )
                 if resp.status_code in (200, 503):
-                    return {"status_code": resp.status_code, "data": resp.json()}
+                    payload = resp.json()
+                    if isinstance(payload, dict):
+                        payload.setdefault("storage_key", f"{resolved_tenant}:{clean_key}")
+                    return {"status_code": resp.status_code, "data": payload}
                 return {"status_code": resp.status_code, "error": resp.text}
             except Exception:
                 continue
@@ -238,8 +284,78 @@ async def execute_test_write(
                     json={"value": value},
                     headers=headers,
                 )
-                return {"status_code": resp.status_code, "data": resp.json()}
+                payload = resp.json()
+                if isinstance(payload, dict):
+                    payload.setdefault("storage_key", f"{resolved_tenant}:{clean_key}")
+                return {"status_code": resp.status_code, "data": payload}
             except Exception:
                 continue
 
     return {"status_code": 503, "error": "No available API node to perform test write"}
+
+
+async def execute_test_read(
+    key: str,
+    candidate_api_nodes: Optional[List[str]] = None,
+    tenant: str = "gold",
+) -> Dict[str, Any]:
+    """Execute a test read by calling an API node's /kv/{key} endpoint."""
+    resolved_tenant, clean_key, headers = _resolve_tenant_and_key(key, tenant)
+    target_apis = candidate_api_nodes or ["api-1", "api-2", "api-3"]
+    encoded_key = quote(clean_key, safe="")
+
+    async with httpx.AsyncClient(timeout=3.0) as client:
+        for api_host in target_apis:
+            base_url = api_host if api_host.startswith("http://") else f"http://{api_host}:8000"
+            try:
+                resp = await client.get(f"{base_url}/kv/{encoded_key}", headers=headers)
+                if resp.status_code in (200, 404, 503):
+                    payload = resp.json()
+                    if isinstance(payload, dict):
+                        payload.setdefault("storage_key", f"{resolved_tenant}:{clean_key}")
+                        payload.setdefault("x_cache", resp.headers.get("X-Cache", ""))
+                    return {"status_code": resp.status_code, "data": payload}
+                return {"status_code": resp.status_code, "error": resp.text}
+            except Exception:
+                continue
+
+    return {"status_code": 503, "error": "No available API node to perform test read"}
+
+
+async def fetch_storage_keys(
+    nodes: Optional[List[str]] = None,
+    limit: int = 200,
+) -> Dict[str, Any]:
+    """List distinct keys stored across healthy storage nodes for the Key Browser."""
+    target_nodes = nodes or get_storage_nodes()
+
+    async def _one(node: str, client: httpx.AsyncClient) -> tuple[str, List[Dict[str, Any]]]:
+        try:
+            resp = await client.get(_node_url(node, "/store"), params={"limit": limit})
+            if resp.status_code == 200:
+                return node, list(resp.json().get("keys") or [])
+        except Exception:
+            pass
+        return node, []
+
+    async with httpx.AsyncClient(timeout=httpx.Timeout(2.0, connect=0.5)) as client:
+        pairs = await asyncio.gather(*(_one(n, client) for n in target_nodes))
+
+    key_map: Dict[str, Dict[str, Any]] = {}
+    for node, items in pairs:
+        for item in items:
+            k = str(item.get("key") or "")
+            if not k:
+                continue
+            entry = key_map.setdefault(
+                k,
+                {"key": k, "nodes": [], "version": item.get("version"), "ts": item.get("ts")},
+            )
+            if node not in entry["nodes"]:
+                entry["nodes"].append(node)
+            if float(item.get("ts") or 0) > float(entry.get("ts") or 0):
+                entry["version"] = item.get("version")
+                entry["ts"] = item.get("ts")
+
+    keys_list = sorted(key_map.values(), key=lambda x: (-float(x.get("ts") or 0), x["key"]))
+    return {"keys": keys_list, "count": len(keys_list)}

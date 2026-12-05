@@ -10,6 +10,7 @@ import os
 import sys
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import quote
 
 import httpx
 
@@ -87,6 +88,24 @@ async def fetch_fs_files(master_url: Optional[str] = None) -> dict[str, Any]:
     url = (master_url or get_fs_master_url()).rstrip("/")
     async with httpx.AsyncClient(timeout=5.0) as client:
         resp = await client.get(f"{url}/files")
+        resp.raise_for_status()
+        return resp.json()
+
+
+async def fetch_fs_file_detail(name: str, master_url: Optional[str] = None) -> dict[str, Any]:
+    url = (master_url or get_fs_master_url()).rstrip("/")
+    clean = quote(name.strip("/"), safe="/")
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        resp = await client.get(f"{url}/files/{clean}")
+        resp.raise_for_status()
+        return resp.json()
+
+
+async def delete_fs_file(name: str, master_url: Optional[str] = None) -> dict[str, Any]:
+    url = (master_url or get_fs_master_url()).rstrip("/")
+    clean = quote(name.strip("/"), safe="/")
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        resp = await client.delete(f"{url}/files/{clean}")
         resp.raise_for_status()
         return resp.json()
 

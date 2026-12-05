@@ -3,7 +3,7 @@ import React from 'react';
 export interface KpiCardProps {
   label: string;
   value: string | number;
-  footnote?: string;
+  footnote?: React.ReactNode;
   trend?: 'up' | 'down' | 'neutral';
   icon?: string;
 }

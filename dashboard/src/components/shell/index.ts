@@ -2,6 +2,7 @@ export { AiCompanionDrawer } from './AiCompanionDrawer.js';
 export { AiOrb } from './AiOrb.js';
 export { AlertsModal } from './AlertsModal.js';
 export { Drawer } from './Drawer.js';
+export { IncidentCommandModal } from './IncidentCommandModal.js';
 export { LoginScreen } from './LoginScreen.js';
 export { Modal } from './Modal.js';
 export { SearchOverlay } from './SearchOverlay.js';

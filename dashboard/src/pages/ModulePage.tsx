@@ -5,39 +5,87 @@ import type {
   SentinelState,
 } from '../types/sentinel.js';
 import { canOperate } from '../lib/auth.js';
-import { EmptyState, KpiCard, PageHero, Skeleton } from '../components/ui/index.js';
+import { EmptyState, PageHero } from '../components/ui/index.js';
+import { ControlCenterPage } from './ControlCenterPage.js';
+import { StorageLabPage } from './StorageLabPage.js';
+import { FileSystemPage } from './FileSystemPage.js';
 
 export interface ModulePageProps {
   moduleDef: ModuleDef;
   session: AuthSession;
   state: SentinelState;
+  acknowledgedIds: string[];
   refreshing: boolean;
   onRefresh: () => void;
   onOpenAlerts: () => void;
+  onOpenIncidentCommand: () => void;
   onOpenAi: () => void;
   onNotify: (title: string, message: string, tone?: 'violet' | 'green' | 'amber' | 'red') => void;
+  onUnauthorized: () => void;
 }
 
-const MUTATING_PRIMARY_MODULES = new Set(['storage', 'filesystem', 'jobs', 'scheduler', 'deploy']);
+const MUTATING_PRIMARY_MODULES = new Set(['jobs', 'scheduler', 'deploy']);
 
 export const ModulePage: React.FC<ModulePageProps> = ({
   moduleDef,
   session,
   state,
+  acknowledgedIds,
   refreshing,
   onRefresh,
   onOpenAlerts,
+  onOpenIncidentCommand,
   onOpenAi,
   onNotify,
+  onUnauthorized,
 }) => {
+  if (moduleDef.id === 'control') {
+    return (
+      <ControlCenterPage
+        moduleDef={moduleDef}
+        session={session}
+        state={state}
+        acknowledgedIds={acknowledgedIds}
+        refreshing={refreshing}
+        onRefresh={onRefresh}
+        onOpenIncidentCommand={onOpenIncidentCommand}
+        onNotify={onNotify}
+        onUnauthorized={onUnauthorized}
+      />
+    );
+  }
+
+  if (moduleDef.id === 'storage') {
+    return (
+      <StorageLabPage
+        moduleDef={moduleDef}
+        session={session}
+        state={state}
+        onNotify={onNotify}
+        onUnauthorized={onUnauthorized}
+      />
+    );
+  }
+
+  if (moduleDef.id === 'filesystem') {
+    return (
+      <FileSystemPage
+        moduleDef={moduleDef}
+        session={session}
+        state={state}
+        onNotify={onNotify}
+        onUnauthorized={onUnauthorized}
+      />
+    );
+  }
+
   const isOperator = canOperate(session);
   const isMutatingPrimary = MUTATING_PRIMARY_MODULES.has(moduleDef.id);
   const hidePrimary = isMutatingPrimary && !isOperator;
   const isSim = state.connectionMode === 'simulation';
-  const ov = state.overview;
 
   const handlePrimaryAction = () => {
-    if (moduleDef.id === 'control' || moduleDef.id === 'security') {
+    if (moduleDef.id === 'security') {
       onOpenAlerts();
       return;
     }
@@ -67,56 +115,10 @@ export const ModulePage: React.FC<ModulePageProps> = ({
         badgeText={isSim ? 'SIMULATED' : undefined}
       />
 
-      {moduleDef.id === 'control' && (
-        <div className="grid kpi-grid" aria-label="Cluster overview metrics">
-          {ov ? (
-            <>
-              <KpiCard
-                label="Managed nodes"
-                value={ov.total_nodes}
-                footnote={`${ov.healthy_nodes}/${ov.total_nodes} healthy across ${ov.zones.length} zones`}
-                trend={ov.healthy_nodes === ov.total_nodes ? 'up' : 'down'}
-              />
-              <KpiCard
-                label="Service availability"
-                value={`${ov.availability_pct.toFixed(2)}%`}
-                footnote={`SLA status: ${ov.sla_status.toUpperCase()}`}
-                trend={ov.sla_status === 'ok' ? 'up' : 'down'}
-              />
-              <KpiCard
-                label="Active workloads"
-                value={ov.workloads.active}
-                footnote={`${ov.workloads.apps_count} hosted apps · ${ov.workloads.batch_running} batch running`}
-              />
-              <KpiCard
-                label="Open incidents"
-                value={String(ov.open_incidents_count).padStart(2, '0')}
-                footnote={`${ov.critical_incidents_count} critical · ${ov.warning_incidents_count} warnings`}
-                trend={ov.open_incidents_count === 0 ? 'up' : 'down'}
-              />
-            </>
-          ) : (
-            [0, 1, 2, 3].map((idx) => (
-              <div key={idx} className="panel kpi">
-                <Skeleton width="55%" height={11} />
-                <div style={{ margin: '12px 0 8px' }}>
-                  <Skeleton width="42%" height={26} />
-                </div>
-                <Skeleton width="80%" height={10} />
-              </div>
-            ))
-          )}
-        </div>
-      )}
-
       <EmptyState
         icon={moduleDef.icon}
         title={`${moduleDef.name} workspace`}
-        description={
-          moduleDef.id === 'control'
-            ? 'The dashboard shell, WebSocket live store, and /api/overview telemetry are active. Interactive topology and deep telemetry panels arrive in the next milestone.'
-            : `Module ${moduleDef.num} route is wired into the Sentinel shell and design system. Full interactive controls for ${moduleDef.name} arrive in an upcoming milestone.`
-        }
+        description={`Module ${moduleDef.num} route is wired into the Sentinel shell and design system. Full interactive controls for ${moduleDef.name} arrive in an upcoming milestone.`}
         actionLabel="Open AI command companion"
         onAction={onOpenAi}
       />

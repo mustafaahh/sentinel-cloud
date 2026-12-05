@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 
 export interface DrawerProps {
   open: boolean;
@@ -16,7 +16,17 @@ export const Drawer: React.FC<DrawerProps> = ({
   title,
   children,
   footer,
-}) => (
+}) => {
+  useEffect(() => {
+    if (!open) return undefined;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
+  return (
   <>
     <div
       className={`drawer-backdrop ${open ? 'open' : ''}`}
@@ -47,4 +57,5 @@ export const Drawer: React.FC<DrawerProps> = ({
       {footer}
     </aside>
   </>
-);
+  );
+};

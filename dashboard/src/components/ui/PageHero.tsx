@@ -7,6 +7,7 @@ export interface PageHeroProps {
   watermark?: string;
   onRefresh?: () => void;
   refreshing?: boolean;
+  refreshLabel?: string;
   primaryLabel?: string;
   onPrimaryAction?: () => void;
   primaryDisabled?: boolean;
@@ -22,6 +23,7 @@ export const PageHero: React.FC<PageHeroProps> = ({
   watermark = '◈',
   onRefresh,
   refreshing = false,
+  refreshLabel = '↻ Refresh',
   primaryLabel,
   onPrimaryAction,
   primaryDisabled = false,
@@ -36,7 +38,7 @@ export const PageHero: React.FC<PageHeroProps> = ({
     <div className="module-actions">
       {onRefresh && (
         <button type="button" className="secondary-btn" onClick={onRefresh} disabled={refreshing}>
-          {refreshing ? '↻ Refreshing...' : '↻ Refresh'}
+          {refreshing ? '↻ Refreshing...' : refreshLabel}
         </button>
       )}
       {!primaryHidden && primaryLabel && onPrimaryAction && (

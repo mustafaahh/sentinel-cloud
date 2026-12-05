@@ -66,8 +66,10 @@ API service (port 8000):
 Controller (port 9000): 
 - GET /api/nodes, GET /api/nodes/{name}, POST /api/nodes/{name}/kill 
 - GET /events?limit=100, POST /api/events/ingest, WebSocket /ws (pushes every event and node change) 
-- POST /api/chaos/{action} -> apply chaos action: kill_api, kill_storage, kill_chunk, kill_worker, kill_cache, corrupt_chunk, delay, drop, cpu_stress, spike, noisy_neighbor, oom_demo, recover_all, partition_storage, heal_partition
+- POST /api/chaos/{action} -> apply chaos action: kill_api, kill_storage, kill_chunk, kill_worker, kill_cache, corrupt_chunk, delay, drop, cpu_stress, spike, attack_wave, noisy_neighbor, oom_demo, recover_all, partition_storage, heal_partition
 - GET /api/chaos/active -> list active chaos faults with seconds remaining
+- POST /api/events/acknowledge -> acknowledge one or all open incidents (operator or admin)
+- POST /api/demo/reset -> clear faults, heal partitions, restart stopped containers, and reset incident/lab counters (operator or admin)
 - GET /api/metrics/summary -> latest aggregated metrics summary (rps, error_rate, p50, p95, p99, cpu_percent, healthy_nodes)
 - GET /api/metrics/history?seconds=120 -> list of metrics summary points for the given past seconds (max 600)
 - GET /api/config/autoscale -> read autoscale configuration (thresholds, windows, cooldown, mode, limits, replicas)
@@ -84,12 +86,17 @@ Controller (port 9000):
 - GET /api/checker/report -> analyze recorded operations and storage nodes for stale reads, lost writes, conflicts, and failed ops
 - POST /api/checker/reset -> clear recorded consistency checker operations and conflicts
 - GET /api/storage/overview -> per-node state, key count, and stats across storage nodes
+- GET /api/storage/keys -> list distinct keys stored across healthy storage nodes (viewer)
 - GET /api/storage/key/{key} -> value and version for a key on each storage node side by side
 - POST /api/storage/test-write -> execute a test write (key, value) through an active API node
+- GET /api/storage/test-read?key= -> execute a test read (key) through an active API node showing quorum acks and stale flag (viewer)
 - GET /api/fs/cluster -> proxy FS Master cluster status (servers, under_replicated_count, under_replicated_chunks)
 - GET /api/fs/files -> proxy FS Master file list
+- GET /api/fs/files/{name} -> proxy FS Master file metadata including chunks and replica locations (viewer)
+- DELETE /api/fs/files/{name} -> delete file from FS Master (operator)
 - POST /api/fs/upload -> multipart file upload proxied to FS Master and chunk servers
 - GET /api/fs/download/{name} -> stream verified file bytes from Sentinel FS with X-Sha256 header
+- POST /api/fs/restart-servers -> restart stopped chunk server containers immediately (operator)
 - GET /api/cache/stats -> aggregate cache stats and hit ratio across API nodes and Redis counters
 - GET /api/config/cache -> read cache configuration (enabled, ttl_s)
 - POST /api/config/cache -> update cache configuration (enabled, ttl_s) at runtime

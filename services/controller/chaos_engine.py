@@ -35,6 +35,7 @@ SUPPORTED_ACTIONS = {
     "drop",
     "cpu_stress",
     "spike",
+    "attack_wave",
     "noisy_neighbor",
     "oom_demo",
     "recover_all",
@@ -64,6 +65,7 @@ class ChaosEngine:
         noisy_starter: Optional[Callable[..., Awaitable[Dict[str, Any]]]] = None,
         noisy_stopper: Optional[Callable[[str], Awaitable[Any]]] = None,
         oom_starter: Optional[Callable[..., Awaitable[Dict[str, Any]]]] = None,
+        attack_wave_runner: Optional[Callable[[int], Awaitable[Dict[str, Any]]]] = None,
     ):
         import os
 
@@ -85,6 +87,7 @@ class ChaosEngine:
         self.noisy_starter = noisy_starter
         self.noisy_stopper = noisy_stopper
         self.oom_starter = oom_starter
+        self.attack_wave_runner = attack_wave_runner
         self._active_faults: Dict[str, Dict[str, Any]] = {}
         self._tasks: Dict[str, asyncio.Task] = {}
         self._partition_timer_task: Optional[asyncio.Task] = None
@@ -185,6 +188,8 @@ class ChaosEngine:
             return await self._apply_recover_all()
         elif action == "spike":
             return await self._apply_spike(body)
+        elif action == "attack_wave":
+            return await self._apply_attack_wave(body)
         elif action == "delay":
             return await self._apply_delay(body, duration_s)
         elif action == "drop":
@@ -391,6 +396,101 @@ class ChaosEngine:
                 node=None,
                 data={"action": "spike", "rps": rps, "duration_s": duration_s, "path": path, "fault_id": fault_id},
             )
+
+    async def _default_run_attack_wave(self, count: int) -> Dict[str, Any]:
+        import os
+        import httpx
+
+        gateway_url = os.getenv("GATEWAY_URL", "http://sentinel-gateway:8080").rstrip("/")
+        blocked = 0
+        total = 0
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            for idx in range(count):
+                mode = idx % 4
+                total += 1
+                try:
+                    if mode == 0:
+                        resp = await client.post(
+                            f"{gateway_url}/arena/attack/flood",
+                            headers={"X-Player": "chaos-wave"},
+                        )
+                    elif mode == 1:
+                        resp = await client.post(
+                            f"{gateway_url}/arena/attack/injection",
+                            json={"key": "../etc/passwd", "value": "x"},
+                            headers={"X-API-Key": "sentinel-gold-key", "X-Player": "chaos-wave"},
+                        )
+                    elif mode == 2:
+                        resp = await client.post(
+                            f"{gateway_url}/arena/attack/oversize",
+                            json={"value": "A" * 5120},
+                            headers={"X-API-Key": "sentinel-gold-key", "X-Player": "chaos-wave"},
+                        )
+                    else:
+                        resp = await client.post(
+                            f"{gateway_url}/arena/attack/bruteforce",
+                            json={"username": "admin", "password": f"bad_{idx}"},
+                            headers={"X-Player": "chaos-wave"},
+                        )
+                    if resp.status_code >= 400:
+                        blocked += 1
+                except Exception:
+                    pass
+        return {"total": total, "blocked": blocked}
+
+    async def _apply_attack_wave(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            count = int(body.get("count", 16))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="Invalid attack_wave count") from exc
+        if count <= 0:
+            raise HTTPException(status_code=422, detail="count must be positive")
+        count = min(count, 60)
+
+        fault_id = f"chaos_{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        duration_s = 5.0
+        self._active_faults[fault_id] = {
+            "id": fault_id,
+            "action": "attack_wave",
+            "node": "sentinel-gateway",
+            "target_nodes": ["sentinel-gateway"],
+            "params": {"count": count},
+            "duration_s": duration_s,
+            "start_time": now,
+            "end_time": now + duration_s,
+        }
+        self._emit_event(
+            "chaos_started",
+            f"Attack wave launched ({count} multi-vector probes against gateway)",
+            node="sentinel-gateway",
+            data={"action": "attack_wave", "count": count, "fault_id": fault_id},
+        )
+        runner = self.attack_wave_runner or self._default_run_attack_wave
+        res = await runner(count)
+
+        async def _finish_wave() -> None:
+            try:
+                await asyncio.sleep(duration_s)
+                self._active_faults.pop(fault_id, None)
+                self._tasks.pop(fault_id, None)
+                self._emit_event(
+                    "chaos_ended",
+                    f"Attack wave completed ({res.get('blocked', 0)}/{res.get('total', count)} blocked)",
+                    node="sentinel-gateway",
+                    data={"action": "attack_wave", "reason": "completed", "fault_id": fault_id, **res},
+                )
+            except asyncio.CancelledError:
+                pass
+
+        self._tasks[fault_id] = asyncio.create_task(_finish_wave())
+        return {
+            "status": "applied",
+            "fault_id": fault_id,
+            "action": "attack_wave",
+            "count": count,
+            **res,
+        }
 
     async def _apply_delay(self, body: Dict[str, Any], duration_s: Optional[float]) -> Dict[str, Any]:
         delay_ms = body.get("delay_ms")

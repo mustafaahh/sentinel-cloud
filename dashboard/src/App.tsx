@@ -34,6 +34,7 @@ import {
   AiCompanionDrawer,
   AiOrb,
   AlertsModal,
+  IncidentCommandModal,
   LoginScreen,
   SearchOverlay,
   Sidebar,
@@ -53,7 +54,9 @@ export const App: React.FC = () => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [alertsOpen, setAlertsOpen] = useState(false);
+  const [incidentOpen, setIncidentOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
+  const [acknowledgedIds, setAcknowledgedIds] = useState<string[]>([]);
   const [transientOrbState, setTransientOrbState] = useState<AiOrbState | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -220,6 +223,7 @@ export const App: React.FC = () => {
         setSearchOpen(false);
         setAiOpen(false);
         setAlertsOpen(false);
+        setIncidentOpen(false);
         setMobileMenuOpen(false);
       }
     };
@@ -282,15 +286,14 @@ export const App: React.FC = () => {
   }
 
   const currentModule = MODULE_MAP[activeRoute] ?? MODULE_MAP.control;
-  const openIncidentsCount = state.overview?.open_incidents_count ?? 0;
-  const criticalCount = state.overview?.critical_incidents_count ?? 0;
-  const activeFaultsCount = state.overview?.active_faults_count ?? 0;
+  const ackSet = new Set(acknowledgedIds);
+  const openIncidents = (state.overview?.open_incidents ?? []).filter((e) => !ackSet.has(e.id));
+  const criticalIncidents = openIncidents.filter((e) => e.severity.toLowerCase() === 'critical');
+  const openIncidentsCount = openIncidents.length;
+  const criticalCount = criticalIncidents.length;
 
   const orbState: AiOrbState =
-    transientOrbState ??
-    (state.connectionMode === 'live' && (criticalCount > 0 || activeFaultsCount > 0)
-      ? 'incident'
-      : 'idle');
+    transientOrbState ?? (criticalCount > 0 ? 'incident' : 'idle');
 
   return (
     <div className="app" id="app">
@@ -318,16 +321,48 @@ export const App: React.FC = () => {
           onToggleTheme={toggleTheme}
         />
 
+        {criticalCount > 0 && (
+          <div className="incident-mode-bar" role="alert" data-testid="incident-mode-banner">
+            <div className="incident-mode-info">
+              <span className="status dot bad">INCIDENT MODE</span>
+              <strong>
+                {criticalCount} critical incident(s): {criticalIncidents[0].message}
+              </strong>
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="secondary-btn"
+                style={{ padding: '5px 10px', fontSize: 10 }}
+                onClick={() => setIncidentOpen(true)}
+              >
+                Timeline &amp; command
+              </button>
+              <button
+                type="button"
+                className="secondary-btn"
+                style={{ padding: '5px 10px', fontSize: 10 }}
+                onClick={() => setAiOpen(true)}
+              >
+                Ask AI
+              </button>
+            </div>
+          </div>
+        )}
+
         <section className="content" id="pageContent">
           <ModulePage
             moduleDef={currentModule}
             session={session}
             state={state}
+            acknowledgedIds={acknowledgedIds}
             refreshing={refreshing}
             onRefresh={() => void hydrateLive(true)}
             onOpenAlerts={() => setAlertsOpen(true)}
+            onOpenIncidentCommand={() => setIncidentOpen(true)}
             onOpenAi={() => setAiOpen(true)}
             onNotify={addToast}
+            onUnauthorized={handleUnauthorized}
           />
         </section>
       </main>
@@ -352,11 +387,32 @@ export const App: React.FC = () => {
         connectionMode={state.connectionMode}
         overview={state.overview}
         events={state.events}
+        acknowledgedIds={acknowledgedIds}
+        onLocalAcknowledge={(ids) =>
+          setAcknowledgedIds((prev) => Array.from(new Set([...prev, ...ids])))
+        }
         onDiagnoseAi={() => {
           setAlertsOpen(false);
           setAiOpen(true);
         }}
         onAfterRecovery={() => hydrateLive(false)}
+        onNotify={addToast}
+        onUnauthorized={handleUnauthorized}
+      />
+
+      <IncidentCommandModal
+        open={incidentOpen}
+        onClose={() => setIncidentOpen(false)}
+        session={session}
+        connectionMode={state.connectionMode}
+        overview={state.overview}
+        criticalIncidents={criticalIncidents}
+        onDiagnoseAi={() => {
+          setIncidentOpen(false);
+          setAiOpen(true);
+        }}
+        onAfterAction={() => hydrateLive(false)}
+        onResetLocal={() => setAcknowledgedIds([])}
         onNotify={addToast}
         onUnauthorized={handleUnauthorized}
       />
