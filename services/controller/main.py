@@ -61,6 +61,7 @@ try:
         fetch_storage_overview,
     )
     from storage_recovery import StorageRecoveryManager
+    from vote_integrity import VoteIntegrityError, VoteIntegrityTracker
 except ImportError:
     from app.audit import audit_logger  # type: ignore[no-redef]
     from app.auth import (  # type: ignore[no-redef]
@@ -95,6 +96,7 @@ except ImportError:
         fetch_storage_overview,
     )
     from app.storage_recovery import StorageRecoveryManager  # type: ignore[no-redef]
+    from app.vote_integrity import VoteIntegrityError, VoteIntegrityTracker  # type: ignore[no-redef]
 
 try:
     from app.scheduler.placement import (
@@ -170,6 +172,7 @@ replacement_lock = asyncio.Lock()
 max_known_node_index = 3
 login_lockout = LoginLockoutManager(max_failures=5, lockout_seconds=60.0)
 security_tracker = SecurityTracker(max_events=20)
+vote_tracker = VoteIntegrityTracker()
 
 
 def _handle_oom_killed(container_name: str, payload: dict[str, Any]) -> None:
@@ -558,7 +561,7 @@ async def replace_node(failed_node_name: str):
                 return
 
         # Register new node as starting and remove failed node from active map
-        del nodes[failed_node_name]
+        nodes.pop(failed_node_name, None)
         new_node = NodeState(name=new_name, zone=zone, state="starting")
         nodes[new_name] = new_node
         notify_node_changed(new_node)
@@ -966,10 +969,11 @@ async def audit_middleware(request: Request, call_next):
         )
 
 
-# Allow CORS from http://localhost:3000
+# Allow CORS from dashboard and hosted vote pages
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=["http://localhost:3000", "http://localhost:8080"],
+    allow_origin_regex=r"^https?://([a-z0-9-]+\.)?localhost(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -1806,6 +1810,73 @@ async def post_scale_app(
     try:
         return await hosting_manager.scale_app(name, body.replicas)
     except HostingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+# ---------------------------------------------------------------------------
+# Zero-Loss Voting Integrity Endpoints (P32)
+# ---------------------------------------------------------------------------
+class VoteIntentBody(BaseModel):
+    poll: str
+    vote_id: str
+    retry_window_s: Optional[float] = None
+
+
+class VoteFinishedBody(BaseModel):
+    poll: str
+    vote_id: Optional[str] = None
+
+
+@app.post("/api/vote/intent")
+async def post_vote_intent(body: VoteIntentBody):
+    """Public endpoint called by voting clients before casting /vote."""
+    try:
+        return await vote_tracker.record_intent(
+            body.poll, body.vote_id, retry_window_s=body.retry_window_s
+        )
+    except VoteIntegrityError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@app.post("/api/vote/duplicate")
+async def post_vote_duplicate(
+    body: VoteIntentBody,
+    _user: AuthUser = Depends(require_operator),
+):
+    """Internal endpoint called by API nodes when a duplicate vote_id is rejected."""
+    try:
+        return await vote_tracker.record_duplicate(body.poll, body.vote_id)
+    except VoteIntegrityError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@app.post("/api/vote/finished")
+async def post_vote_finished(body: VoteFinishedBody):
+    """Public endpoint called when a client exhausts retries for a vote."""
+    try:
+        return await vote_tracker.mark_finished(body.poll, vote_id=body.vote_id)
+    except VoteIntegrityError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@app.post("/api/vote/reset")
+async def post_vote_reset(
+    poll: Optional[str] = Query(default=None),
+    _user: AuthUser = Depends(require_operator),
+):
+    return await vote_tracker.reset(poll=poll)
+
+
+@app.get("/api/vote/integrity")
+async def get_vote_integrity(
+    poll: str = Query(default="demo"),
+    settled: bool = Query(default=False),
+    _user: AuthUser = Depends(require_viewer),
+):
+    """Return intended, stored, lost, duplicates_rejected, and pending counts."""
+    try:
+        return await vote_tracker.get_integrity(poll, settled=settled)
+    except VoteIntegrityError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
 

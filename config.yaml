@@ -71,3 +71,12 @@ hosting:
   allowed_images:
     - nginx:alpine
     - httpd:alpine
+
+polls:
+  demo:
+    question: "Which Sentinel Cloud capability would you stress-test live?"
+    options:
+      - Self-Healing
+      - Quorum Storage
+      - Predictive Scaling
+      - Chaos Defense

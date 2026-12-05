@@ -43,8 +43,9 @@ def get_db_path() -> str:
 def get_conn(db_path: str | None = None) -> sqlite3.Connection:
     """Return a SQLite connection with Row factory."""
     path = db_path or get_db_path()
-    conn = sqlite3.connect(path, check_same_thread=False)
+    conn = sqlite3.connect(path, timeout=10.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA synchronous=NORMAL")
     return conn
 
 
@@ -53,6 +54,7 @@ def init_db(db_path: str | None = None) -> None:
     path = db_path or get_db_path()
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     conn = get_conn(path)
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS kv (
@@ -155,22 +157,45 @@ def db_list(
     after_key: str | None = None,
     limit: int = 100,
     db_path: str | None = None,
+    prefix: str | None = None,
+    include_values: bool = False,
 ) -> list[dict[str, Any]]:
+    clauses: list[str] = ["deleted=0"]
+    params: list[Any] = []
+    if prefix:
+        last_ord = ord(prefix[-1])
+        if last_ord < 0x10FFFF:
+            upper = prefix[:-1] + chr(last_ord + 1)
+            clauses.append("key >= ? AND key < ?")
+            params.extend([prefix, upper])
+        else:
+            clauses.append("substr(key, 1, ?) = ?")
+            params.extend([len(prefix), prefix])
+    if after_key:
+        clauses.append("key > ?")
+        params.append(after_key)
+
+    cols = "key, value, version, ts" if include_values else "key, version, ts"
+    sql = f"SELECT {cols} FROM kv WHERE {' AND '.join(clauses)} ORDER BY key LIMIT ?"
+    params.append(limit)
+
     conn = get_conn(db_path)
     try:
-        if after_key:
-            rows = conn.execute(
-                "SELECT key, version, ts FROM kv WHERE key > ? AND deleted=0 ORDER BY key LIMIT ?",
-                (after_key, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT key, version, ts FROM kv WHERE deleted=0 ORDER BY key LIMIT ?",
-                (limit,),
-            ).fetchall()
+        rows = conn.execute(sql, tuple(params)).fetchall()
     finally:
         conn.close()
-    return [{"key": r["key"], "version": json.loads(r["version"]), "ts": r["ts"]} for r in rows]
+
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        item: dict[str, Any] = {
+            "key": r["key"],
+            "version": json.loads(r["version"]),
+            "ts": r["ts"],
+        }
+        if include_values:
+            item["value"] = r["value"]
+        out.append(item)
+    return out
 
 
 def db_key_count(db_path: str | None = None) -> int:

@@ -185,6 +185,20 @@ class CacheClient:
             )
         return self._redis
 
+    async def warmup(self) -> bool:
+        """Best-effort startup ping to pre-warm DNS and the Redis connection pool."""
+        if not self.is_enabled:
+            return False
+        r = self._get_redis()
+        for attempt in range(2):
+            try:
+                await asyncio.wait_for(r.ping(), timeout=max(0.25, self.timeout_s))
+                self.redis_up = True
+                return True
+            except Exception as exc:
+                logger.debug("Redis warmup attempt %d failed: %s", attempt + 1, exc)
+        return False
+
     async def close(self) -> None:
         if self._redis is not None and self._owns_redis:
             try:
@@ -246,30 +260,45 @@ class CacheClient:
         return result, "BYPASS"
 
     async def _miss_fetch(
-        self, key: str, fetcher: Callable[[], Awaitable[dict[str, Any]]]
+        self,
+        key: str,
+        fetcher: Callable[[], Awaitable[dict[str, Any]]],
+        *,
+        ttl_s: float | None = None,
+        full_payload: bool = False,
     ) -> tuple[dict[str, Any], str]:
         result = await fetcher()
         if result.get("quorum_met", True):
-            await self._store_value(key, result)
+            await self._store_value(key, result, ttl_s=ttl_s, full_payload=full_payload)
         self.misses += 1
         await self._incr_counter(REDIS_MISSES_KEY, CACHE_MISSES_TOTAL)
         result["cached"] = False
         return result, "MISS"
 
-    async def _store_value(self, key: str, result: dict[str, Any]) -> None:
-        ttl = self.ttl_s
+    async def _store_value(
+        self,
+        key: str,
+        result: dict[str, Any],
+        *,
+        ttl_s: float | None = None,
+        full_payload: bool = False,
+    ) -> None:
+        ttl = self.ttl_s if ttl_s is None else float(ttl_s)
         if ttl <= 0:
             return
-        payload = json.dumps({
-            "key": result.get("key", key),
-            "value": result.get("value"),
-            "version": result.get("version"),
-            "ts": result.get("ts"),
-            "acks": result.get("acks"),
-            "nodes_answered": result.get("nodes_answered"),
-            "quorum_met": result.get("quorum_met", True),
-            "stale": result.get("stale", False),
-        })
+        if full_payload:
+            payload = json.dumps(result)
+        else:
+            payload = json.dumps({
+                "key": result.get("key", key),
+                "value": result.get("value"),
+                "version": result.get("version"),
+                "ts": result.get("ts"),
+                "acks": result.get("acks"),
+                "nodes_answered": result.get("nodes_answered"),
+                "quorum_met": result.get("quorum_met", True),
+                "stale": result.get("stale", False),
+            })
         r = self._get_redis()
         if float(ttl).is_integer() and ttl >= 1:
             await self._run_redis(r.set(self._kv_key(key), payload, ex=int(ttl)))
@@ -285,6 +314,9 @@ class CacheClient:
         self,
         key: str,
         fetcher: Callable[[], Awaitable[dict[str, Any]]],
+        *,
+        ttl_s: float | None = None,
+        full_payload: bool = False,
     ) -> tuple[dict[str, Any], str]:
         """Return (result, X-Cache status) using cache-aside with stampede lock."""
         if not self.is_enabled:
@@ -314,7 +346,9 @@ class CacheClient:
                 raw_again = await self._run_redis(r.get(kv_key))
                 if raw_again not in (None, _REDIS_ERR):
                     return await self._hit_result(raw_again)
-                return await self._miss_fetch(key, fetcher)
+                return await self._miss_fetch(
+                    key, fetcher, ttl_s=ttl_s, full_payload=full_payload
+                )
             finally:
                 await self._release_lock(lock_key, token)
 
@@ -334,7 +368,9 @@ class CacheClient:
         final_raw = await self._run_redis(r.get(kv_key))
         if final_raw not in (None, _REDIS_ERR):
             return await self._hit_result(final_raw)
-        return await self._miss_fetch(key, fetcher)
+        return await self._miss_fetch(
+            key, fetcher, ttl_s=ttl_s, full_payload=full_payload
+        )
 
     async def invalidate(self, key: str) -> bool:
         """Delete cached key on PUT /kv/{key}; fail-open if Redis is down or slow."""

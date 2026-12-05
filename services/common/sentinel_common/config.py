@@ -293,3 +293,48 @@ def get_hosting_config(config_path: str | Path | None = None) -> dict[str, Any]:
         "app_mem_mb": max(32, int(hosting.get("app_mem_mb", 64))),
         "allowed_images": allowed_images,
     }
+
+
+def get_polls_config(config_path: str | Path | None = None) -> dict[str, dict[str, Any]]:
+    """Return configured polls mapping poll_id -> {question, options} from config.yaml."""
+    default_polls: dict[str, dict[str, Any]] = {
+        "demo": {
+            "question": "Which Sentinel Cloud capability would you stress-test live?",
+            "options": [
+                "Self-Healing",
+                "Quorum Storage",
+                "Predictive Scaling",
+                "Chaos Defense",
+            ],
+        }
+    }
+    try:
+        cfg = load_config(config_path)
+    except FileNotFoundError:
+        return default_polls
+
+    raw_polls = cfg.get("polls") if isinstance(cfg, dict) else None
+    if not isinstance(raw_polls, dict) or not raw_polls:
+        return default_polls
+
+    polls: dict[str, dict[str, Any]] = {}
+    for poll_id, raw_val in raw_polls.items():
+        pid = str(poll_id).strip()
+        if not pid:
+            continue
+        if isinstance(raw_val, dict):
+            question = str(raw_val.get("question") or f"Poll: {pid}").strip()
+            raw_opts = raw_val.get("options")
+        elif isinstance(raw_val, list):
+            question = f"Poll: {pid}"
+            raw_opts = raw_val
+        else:
+            continue
+
+        if not isinstance(raw_opts, list):
+            continue
+        options = [str(opt).strip() for opt in raw_opts if str(opt).strip()]
+        if options:
+            polls[pid] = {"question": question, "options": options}
+
+    return polls or default_polls

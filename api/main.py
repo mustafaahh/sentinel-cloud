@@ -9,6 +9,10 @@ import time
 from contextlib import asynccontextmanager
 from typing import Optional
 from fastapi import FastAPI, Request, Response
+try:
+    from fastapi.middleware.cors import CORSMiddleware
+except ImportError:  # Allow lightweight FastAPI unit-test stubs without middleware package
+    CORSMiddleware = None  # type: ignore[assignment]
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from prometheus_client import (
@@ -38,6 +42,12 @@ from security import (  # noqa: E402
     parse_kv_put_payload,
     scope_key,
     validate_kv_key,
+)
+from voting import (  # noqa: E402
+    VoteValidationError,
+    compute_poll_results,
+    report_vote_duplicate,
+    submit_vote,
 )
 from sentinel_common.service_auth import get_service_auth_headers  # noqa: E402
 
@@ -144,6 +154,13 @@ class KvPutBody(BaseModel):
     value: str
 
 
+class VoteRequestBody(BaseModel):
+    poll: str
+    option: str
+    voter: Optional[str] = "anonymous"
+    vote_id: str
+
+
 # Quorum storage client, Redis cache client, and security helpers (singletons)
 storage_client = StorageClient(node_name=NODE_NAME, zone=ZONE)
 cache_client = CacheClient(node_name=NODE_NAME)
@@ -165,6 +182,7 @@ async def _get_checker_client():
 async def lifespan(app: FastAPI):
     if os.getenv("CPU_BURN", "").strip().lower() in ("1", "true", "yes", "on"):
         set_cpu_burn(True)
+    await cache_client.warmup()
     # Start background config, cache config, and partition pollers
     poller_task = asyncio.create_task(poll_config_loop())
     cache_poller_task = asyncio.create_task(poll_cache_config_loop())
@@ -184,6 +202,14 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Sentinel Cloud API", lifespan=lifespan)
+if CORSMiddleware is not None and hasattr(app, "add_middleware"):
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origin_regex=r"^https?://([a-z0-9-]+\.)?localhost(:\d+)?$",
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 
 @app.middleware("http")
@@ -617,3 +643,83 @@ async def kv_get(key: str, request: Request, response: Response):
 @app.get("/cache/stats/")
 async def get_cache_stats():
     return await cache_client.stats()
+
+
+# ---------------------------------------------------------------------------
+# Zero-Loss Quorum Voting Endpoints (P32)
+# ---------------------------------------------------------------------------
+
+@app.post("/vote")
+@app.post("/vote/")
+async def post_vote(body: VoteRequestBody):
+    try:
+        result = await submit_vote(
+            poll=body.poll,
+            option=body.option,
+            voter=body.voter,
+            vote_id=body.vote_id,
+            storage_client=storage_client,
+            node_name=NODE_NAME,
+        )
+        if result.get("duplicate"):
+            report_vote_duplicate(
+                result["poll"],
+                result["vote_id"],
+                node_name=NODE_NAME,
+                client_getter=_get_checker_client,
+                bg_tasks=_bg_checker_tasks,
+            )
+        return result
+    except VoteValidationError as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": exc.error, "detail": exc.detail},
+        )
+    except QuorumNotMet as exc:
+        return Response(
+            status_code=503,
+            content=json.dumps({
+                "error": "quorum_unavailable",
+                "detail": str(exc),
+                "acks": len(exc.nodes_answered),
+                "nodes_answered": exc.nodes_answered,
+                "quorum_needed": exc.quorum_needed,
+                "quorum_met": False,
+                "served_by": NODE_NAME,
+            }),
+            media_type="application/json",
+        )
+
+
+@app.get("/poll/{poll}/results")
+@app.get("/poll/{poll}/results/")
+async def get_poll_results(poll: str, response: Response):
+    try:
+        result, cache_status = await compute_poll_results(
+            poll,
+            storage_client=storage_client,
+            cache_client=cache_client,
+            node_name=NODE_NAME,
+            cache_ttl_s=1.0,
+        )
+        response.headers["X-Cache"] = cache_status
+        return result
+    except VoteValidationError as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": exc.error, "detail": exc.detail},
+        )
+    except QuorumNotMet as exc:
+        return Response(
+            status_code=503,
+            content=json.dumps({
+                "error": "quorum_unavailable",
+                "detail": str(exc),
+                "acks": len(exc.nodes_answered),
+                "nodes_answered": exc.nodes_answered,
+                "quorum_needed": exc.quorum_needed,
+                "quorum_met": False,
+                "served_by": NODE_NAME,
+            }),
+            media_type="application/json",
+        )

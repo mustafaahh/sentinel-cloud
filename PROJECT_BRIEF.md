@@ -22,9 +22,9 @@ controller/app/ (the manager, hosting.py)
 storage/app/ (replicated key-value node, 3 copies) 
 fs_master/app/, fs_chunk/app/ (Sentinel FS) 
 batch_master/app/, batch_worker/app/ (MapReduce) 
-sites/ (hello, portfolio, countdown sample websites for hosting) 
+sites/ (hello, portfolio, countdown, vote sample websites for hosting) 
 dashboard/ (React app) 
-tools/ (loadgen, attack scripts, seed_check, chaos helpers) 
+tools/ (loadgen, attack scripts, seed_check, chaos helpers, vote_bots) 
 tests/ (unit, integration, chaos) 
 experiments/ (runner, results, graphs) 
 docs/ 
@@ -60,6 +60,8 @@ API service (port 8000):
 - PUT /kv/{key} body value -> acks, nodes_answered, quorum_met, served_by (503 if quorum not met)
 - GET /kv/{key} -> value, version, ts, acks, nodes_answered, quorum_met, served_by (503 if quorum not met); sets X-Cache header (HIT, MISS, BYPASS, DISABLED)
 - GET /cache/stats -> per-node cache stats (node, enabled, ttl_s, hits, misses, bypass, hit_ratio, hit_ratio_pct, redis_up)
+- POST /vote body {poll, option, voter, vote_id} -> idempotent quorum vote under vote:<poll>:<vote_id> returning status, duplicate, poll, option, voter, vote_id, key, acks, nodes_answered, quorum_met, served_by (503 if quorum not met)
+- GET /poll/{poll}/results -> poll, question, options, counts, total, acks, nodes_answered, quorum_met, stale, served_by (cached 1s in Redis with X-Cache header; 503 if quorum not met)
 Controller (port 9000): 
 - GET /api/nodes, GET /api/nodes/{name}, POST /api/nodes/{name}/kill 
 - GET /events?limit=100, POST /api/events/ingest, WebSocket /ws (pushes every event and node change) 
@@ -102,6 +104,11 @@ Controller (port 9000):
 - DELETE /api/apps/{name} -> remove Gateway Nginx configs, app containers, node state, and built zip image (admin or operator)
 - POST /api/apps/{name}/kill-replica -> stop one app replica container to trigger failure detection and self-healing (admin or operator)
 - POST /api/apps/{name}/scale body: {replicas} -> scale hosted app replicas (1..6) and reload Gateway Nginx (admin or operator)
+- POST /api/vote/intent body: {poll, vote_id, retry_window_s?} -> record intended vote before /vote submission (public)
+- POST /api/vote/duplicate body: {poll, vote_id} -> record duplicate vote rejection (operator)
+- POST /api/vote/finished body: {poll, vote_id?} -> mark vote retry attempts finished (public)
+- POST /api/vote/reset?poll= -> reset recorded vote intents and duplicate counters (operator)
+- GET /api/vote/integrity?poll= -> intended, stored, lost, duplicates_rejected, pending, and storage_nodes_answered (viewer)
 - Control-plane roles (JWT via Authorization: Bearer or WebSocket /ws?token=):
   - public: GET /health, POST /api/auth/login, public status endpoint
   - viewer: every GET endpoint (except /api/audit) and WebSocket /ws
@@ -109,7 +116,7 @@ Controller (port 9000):
   - admin: operator permissions + POST /api/config/*, app management, GET /api/audit
 Storage node (port 7000):
 - GET /health -> status, node
-- GET /store -> list keys with versions; supports ?after_key= and ?limit=
+- GET /store -> list keys with versions; supports ?prefix=, ?after_key=, ?limit=, and ?include_values=
 - GET /store/{key} -> full record (key, value, version vector, ts, deleted) or 404
 - PUT /store/{key} body: {value, version (vector), ts} -> {applied, record}; accepts if incoming version is after or concurrent-but-newer; ignores if older
 - GET /admin/stats -> key_count, writes, ignored_writes, syncs, keys_pulled, keys_pushed, node

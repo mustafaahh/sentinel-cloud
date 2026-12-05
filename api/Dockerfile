@@ -9,10 +9,11 @@ COPY api/requirements.txt .
 COPY api/main.py .
 COPY config.yaml ./config.yaml
 
-# Quorum client, Redis cache client, API security, and common library
+# Quorum client, Redis cache client, API security, voting, and common library
 COPY services/api/app/quorum.py ./quorum.py
 COPY services/api/app/cache.py ./cache.py
 COPY services/api/app/security.py ./security.py
+COPY services/api/app/voting.py ./voting.py
 COPY services/common/sentinel_common/ ./sentinel_common/
 
 EXPOSE 8000

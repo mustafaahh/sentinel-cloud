@@ -122,10 +122,19 @@ async def get_partition_config():
 
 @app.get("/store")
 async def list_keys(
+    prefix: str | None = Query(default=None, alias="prefix"),
     after_key: str | None = Query(default=None, alias="after_key"),
     limit: int = Query(default=100, ge=1, le=1000),
+    include_values: bool = Query(default=False, alias="include_values"),
 ):
-    return {"keys": db_list(after_key=after_key, limit=limit)}
+    return {
+        "keys": db_list(
+            after_key=after_key,
+            limit=limit,
+            prefix=prefix,
+            include_values=include_values,
+        )
+    }
 
 
 @app.get("/store/{key}")

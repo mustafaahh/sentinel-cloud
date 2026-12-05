@@ -10,9 +10,11 @@ and R (read quorum) obtained from the controller. Supports:
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
+import socket
 import sys
 import time
 from pathlib import Path
@@ -206,6 +208,9 @@ class StorageClient:
         self._allowed_hosts: list[str] | None = allowed_hosts
         self._client: httpx.AsyncClient | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._key_locks: dict[str, asyncio.Lock] = {}
+        self._dns_cache: dict[str, tuple[str | None, float]] = {}
+        self._dns_inflight: dict[str, asyncio.Task[str | None]] = {}
 
     @property
     def effective_hosts(self) -> list[str]:
@@ -225,7 +230,8 @@ class StorageClient:
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
             self._client = httpx.AsyncClient(
-                timeout=httpx.Timeout(1.0, connect=0.3)
+                timeout=httpx.Timeout(1.0, connect=0.3),
+                limits=httpx.Limits(max_connections=300, max_keepalive_connections=100),
             )
         return self._client
 
@@ -253,6 +259,67 @@ class StorageClient:
             return f"http://{host}{path}"
         return f"http://{host}:7000{path}"
 
+    @staticmethod
+    def _split_host_port(host: str) -> tuple[str, int]:
+        if ":" in host:
+            h, p = host.rsplit(":", 1)
+            return h, int(p)
+        return host, 7000
+
+    async def _resolve_node_url(self, host: str, path: str, client: Any) -> str | None:
+        """Resolve Docker DNS hostnames with short coalesced caching to avoid NXDOMAIN thread stalls."""
+        if (
+            type(client) is not httpx.AsyncClient
+            or type(getattr(client, "_transport", None)) is not httpx.AsyncHTTPTransport
+        ):
+            return self._node_url(host, path)
+
+        hostname, port = self._split_host_port(host)
+        if hostname in ("localhost", "127.0.0.1"):
+            return f"http://{hostname}:{port}{path}"
+        try:
+            ipaddress.ip_address(hostname)
+            return f"http://{hostname}:{port}{path}"
+        except ValueError:
+            pass
+
+        now = time.monotonic()
+        cached = self._dns_cache.get(hostname)
+        if cached is not None and now < cached[1]:
+            return f"http://{cached[0]}:{port}{path}" if cached[0] else None
+
+        task = self._dns_inflight.get(hostname)
+        if task is None or task.done():
+            async def _lookup() -> str | None:
+                try:
+                    infos = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            socket.getaddrinfo,
+                            hostname,
+                            port,
+                            socket.AF_INET,
+                            socket.SOCK_STREAM,
+                        ),
+                        timeout=0.35,
+                    )
+                    ip = str(infos[0][4][0]) if infos else None
+                except Exception:
+                    ip = None
+                ttl = 2.0 if ip else 1.5
+                self._dns_cache[hostname] = (ip, time.monotonic() + ttl)
+                return ip
+
+            task = asyncio.create_task(_lookup())
+            self._dns_inflight[hostname] = task
+            task.add_done_callback(lambda _t, h=hostname: self._dns_inflight.pop(h, None))
+
+        resolved_ip = await asyncio.shield(task)
+        return f"http://{resolved_ip}:{port}{path}" if resolved_ip else None
+
+    def _invalidate_dns(self, host: str) -> None:
+        hostname, _ = self._split_host_port(host)
+        self._dns_cache.pop(hostname, None)
+
     async def _read_one(
         self, host: str, key: str, client: httpx.AsyncClient,
     ) -> dict[str, Any] | None:
@@ -260,7 +327,9 @@ class StorageClient:
 
         Returns record dict, {'_node': host, '_not_found': True} on 404, or None on error.
         """
-        url = self._node_url(host, f"/store/{key}")
+        url = await self._resolve_node_url(host, f"/store/{key}", client)
+        if url is None:
+            return None
         try:
             resp = await client.get(url, headers={"X-Node": self.node_name})
             if resp.status_code == 200:
@@ -271,6 +340,7 @@ class StorageClient:
                 return {"_node": host, "_not_found": True}
             return None
         except Exception:
+            self._invalidate_dns(host)
             return None
 
     # -- internal write to one node --
@@ -285,7 +355,9 @@ class StorageClient:
         client: httpx.AsyncClient,
     ) -> dict[str, Any] | None:
         """PUT /store/{key} on a single storage node."""
-        url = self._node_url(host, f"/store/{key}")
+        url = await self._resolve_node_url(host, f"/store/{key}", client)
+        if url is None:
+            return None
         body = {"value": value, "version": version, "ts": ts}
         try:
             resp = await client.put(url, json=body, headers={"X-Node": self.node_name})
@@ -295,6 +367,7 @@ class StorageClient:
                 return data
             return None
         except Exception:
+            self._invalidate_dns(host)
             return None
 
     # -- pick newest record from a list of responses --
@@ -552,6 +625,264 @@ class StorageClient:
             "stale": False,
             "served_by": self.node_name,
         }
+
+    async def _list_one_host(
+        self,
+        host: str,
+        prefix: str,
+        client: httpx.AsyncClient,
+        *,
+        include_values: bool = True,
+        page_size: int = 1000,
+    ) -> list[dict[str, Any]] | None:
+        """Fetch all keys matching prefix from a single storage node."""
+        entries: list[dict[str, Any]] = []
+        after_key: str | None = None
+        url = await self._resolve_node_url(host, "/store", client)
+        if url is None:
+            return None
+        try:
+            while True:
+                params: dict[str, Any] = {"prefix": prefix, "limit": page_size}
+                if include_values:
+                    params["include_values"] = "true"
+                if after_key is not None:
+                    params["after_key"] = after_key
+                resp = await client.get(
+                    url,
+                    params=params,
+                    headers={"X-Node": self.node_name},
+                )
+                if resp.status_code != 200:
+                    return None
+                batch = resp.json().get("keys", [])
+                if not batch:
+                    break
+                entries.extend(batch)
+                if len(batch) < page_size:
+                    break
+                after_key = str(batch[-1]["key"])
+            return entries
+        except Exception:
+            self._invalidate_dns(host)
+            return None
+
+    async def list_prefix(
+        self,
+        prefix: str,
+        *,
+        include_values: bool = True,
+    ) -> dict[str, Any]:
+        """List all keys matching prefix by merging listings from at least R nodes."""
+        client = await self._get_client()
+        target_hosts = self.effective_hosts
+        tasks = [
+            asyncio.create_task(
+                self._list_one_host(host, prefix, client, include_values=include_values)
+            )
+            for host in target_hosts
+        ]
+
+        nodes_answered: list[str] = []
+        by_key: dict[str, list[dict[str, Any]]] = {}
+        r_needed = self.R
+        mode = str(_quorum_config.get("mode", "strong")).lower()
+
+        if tasks:
+            done, _ = await asyncio.wait(tasks, timeout=2.5)
+            task_to_host = dict(zip(tasks, target_hosts))
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            for fut in done:
+                host = task_to_host[fut]
+                try:
+                    batch = fut.result()
+                except Exception:
+                    batch = None
+                if batch is None:
+                    continue
+                nodes_answered.append(host)
+                for item in batch:
+                    k = item.get("key")
+                    if k:
+                        rec = dict(item)
+                        rec.setdefault("version", {})
+                        by_key.setdefault(str(k), []).append(rec)
+
+        quorum_met = len(nodes_answered) >= r_needed
+        if not nodes_answered or (not quorum_met and mode != "relaxed"):
+            raise QuorumNotMet(
+                f"quorum_unavailable: Prefix list quorum not met: got {len(nodes_answered)}/{r_needed} responses for '{prefix}'",
+                nodes_answered=nodes_answered,
+                quorum_needed=r_needed,
+            )
+
+        merged_items: list[dict[str, Any]] = []
+        for k in sorted(by_key.keys()):
+            newest = dict(self._pick_newest(by_key[k]))
+            newest.pop("_node", None)
+            merged_items.append(newest)
+
+        return {
+            "prefix": prefix,
+            "keys": merged_items,
+            "count": len(merged_items),
+            "acks": len(nodes_answered),
+            "nodes_answered": nodes_answered,
+            "quorum_met": quorum_met,
+            "stale": not quorum_met,
+            "served_by": self.node_name,
+        }
+
+    async def put_if_absent(self, key: str, value: str) -> dict[str, Any]:
+        """Idempotent quorum write: returns duplicate=True without overwriting if key exists."""
+        lock = self._key_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            client = await self._get_client()
+            target_hosts = self.effective_hosts
+            r_needed = self.R
+            w_needed = self.W
+            mode = str(_quorum_config.get("mode", "strong")).lower()
+
+            read_tasks = [
+                asyncio.create_task(self._read_one(host, key, client))
+                for host in target_hosts
+            ]
+            existing: list[dict[str, Any]] = []
+            missing: list[str] = []
+            if read_tasks:
+                done, _ = await asyncio.wait(read_tasks, timeout=1.0)
+                for t in read_tasks:
+                    if not t.done():
+                        t.cancel()
+                for fut in done:
+                    res = fut.result()
+                    if res is None:
+                        continue
+                    if res.get("_not_found"):
+                        missing.append(res["_node"])
+                    else:
+                        existing.append(res)
+
+            total_responses = len(existing) + len(missing)
+            if total_responses == 0 or (mode != "relaxed" and total_responses < r_needed):
+                answered = [r["_node"] for r in existing] + missing
+                raise QuorumNotMet(
+                    f"quorum_unavailable: Quorum not met checking key '{key}': {total_responses}/{r_needed}",
+                    nodes_answered=answered,
+                    quorum_needed=r_needed,
+                )
+
+            if existing:
+                newest = self._pick_newest(existing)
+                acks = [r["_node"] for r in existing]
+                if len(acks) < w_needed and missing:
+                    rep_tasks = [
+                        asyncio.create_task(
+                            self._write_one(
+                                host,
+                                key,
+                                newest.get("value", value),
+                                newest.get("version", {self.node_name: 1}),
+                                float(newest.get("ts", time.time())),
+                                client,
+                            )
+                        )
+                        for host in missing
+                    ]
+                    done, _ = await asyncio.wait(rep_tasks, timeout=1.0)
+                    for t in rep_tasks:
+                        if not t.done():
+                            t.cancel()
+                    for fut in done:
+                        res = fut.result()
+                        if res is not None and res["_node"] not in acks:
+                            acks.append(res["_node"])
+
+                quorum_met = len(acks) >= w_needed
+                if not quorum_met and mode != "relaxed":
+                    raise QuorumNotMet(
+                        f"quorum_unavailable: Write quorum not met for existing key '{key}': {len(acks)}/{w_needed}",
+                        nodes_answered=acks,
+                        quorum_needed=w_needed,
+                    )
+                return {
+                    "key": key,
+                    "value": newest.get("value"),
+                    "version": newest.get("version"),
+                    "ts": newest.get("ts"),
+                    "acks": len(acks),
+                    "nodes_answered": acks,
+                    "quorum_met": quorum_met,
+                    "duplicate": True,
+                    "stale": not quorum_met,
+                    "served_by": self.node_name,
+                }
+
+            version = {self.node_name: 1}
+            ts = time.time()
+            write_tasks = [
+                asyncio.create_task(self._write_one(host, key, value, version, ts, client))
+                for host in target_hosts
+            ]
+            acks = []
+            effective_version = dict(version)
+            if write_tasks:
+                done, _ = await asyncio.wait(write_tasks, timeout=1.0)
+                for t in write_tasks:
+                    if not t.done():
+                        t.cancel()
+                for fut in done:
+                    res = fut.result()
+                    if res is not None and res.get("applied", False):
+                        acks.append(res["_node"])
+                        rec_ver = (res.get("record") or {}).get("version")
+                        if isinstance(rec_ver, dict):
+                            effective_version = merge(effective_version, rec_ver)
+
+            quorum_met = len(acks) >= w_needed
+            if not quorum_met:
+                if mode == "relaxed" and len(acks) > 0:
+                    missed = [h for h in self.hosts if h not in acks]
+                    _hinted_handoff[key] = {
+                        "key": key,
+                        "value": value,
+                        "version": effective_version,
+                        "ts": ts,
+                        "missed": missed,
+                    }
+                    return {
+                        "key": key,
+                        "value": value,
+                        "version": effective_version,
+                        "ts": ts,
+                        "acks": len(acks),
+                        "nodes_answered": acks,
+                        "quorum_met": False,
+                        "duplicate": False,
+                        "stale": True,
+                        "hinted_handoff": len(missed),
+                        "served_by": self.node_name,
+                    }
+                raise QuorumNotMet(
+                    f"quorum_unavailable: Write quorum not met: got {len(acks)}/{w_needed} acks for key '{key}'",
+                    nodes_answered=acks,
+                    quorum_needed=w_needed,
+                )
+
+            return {
+                "key": key,
+                "value": value,
+                "version": effective_version,
+                "ts": ts,
+                "acks": len(acks),
+                "nodes_answered": acks,
+                "quorum_met": True,
+                "duplicate": False,
+                "stale": False,
+                "served_by": self.node_name,
+            }
 
 
 class QuorumNotMet(Exception):

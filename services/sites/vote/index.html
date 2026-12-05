@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Live Vote — Sentinel Cloud</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main class="vote-shell">
+    <header class="vote-header">
+      <span class="eyebrow">SENTINEL CLOUD · ZERO-LOSS VOTE</span>
+      <h1 id="poll-question">Loading poll...</h1>
+      <p class="subtitle">Tap an option below. Your vote retries automatically until quorum saves it.</p>
+    </header>
+
+    <section class="card" aria-label="Vote options">
+      <div id="options-grid" class="options-grid"></div>
+      <div id="vote-status" class="vote-status" role="status" aria-live="polite">
+        Ready to vote
+      </div>
+    </section>
+
+    <section class="card" aria-label="Live results">
+      <div class="results-head">
+        <h2>Live Results</h2>
+        <span id="total-votes" class="total-badge">0 votes</span>
+      </div>
+      <div id="results-chart" class="results-chart"></div>
+      <p id="results-meta" class="results-meta">Refreshing every 1s...</p>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
