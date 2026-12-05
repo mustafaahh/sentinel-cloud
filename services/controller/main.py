@@ -63,6 +63,8 @@ try:
     from storage_recovery import StorageRecoveryManager
     from vote_integrity import VoteIntegrityError, VoteIntegrityTracker
     from arena import ARENA_ATTACK_TYPES, ArenaError, ArenaManager
+    from assistant import ASSISTANT_TOPICS, explain_topic
+    from overview import build_overview
 except ImportError:
     from app.audit import audit_logger  # type: ignore[no-redef]
     from app.auth import (  # type: ignore[no-redef]
@@ -99,6 +101,8 @@ except ImportError:
     from app.storage_recovery import StorageRecoveryManager  # type: ignore[no-redef]
     from app.vote_integrity import VoteIntegrityError, VoteIntegrityTracker  # type: ignore[no-redef]
     from app.arena import ARENA_ATTACK_TYPES, ArenaError, ArenaManager  # type: ignore[no-redef]
+    from app.assistant import ASSISTANT_TOPICS, explain_topic  # type: ignore[no-redef]
+    from app.overview import build_overview  # type: ignore[no-redef]
 
 try:
     from app.scheduler.placement import (
@@ -1971,6 +1975,53 @@ def post_internal_arena_attempt(
         )
     except ArenaError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+# ---------------------------------------------------------------------------
+# Dashboard Overview & Rule-Based Assistant Endpoints (P34)
+# ---------------------------------------------------------------------------
+async def _build_live_overview() -> Dict[str, Any]:
+    return await build_overview(
+        nodes=nodes,
+        metrics_collector=metrics_collector,
+        sla_engine=sla_engine,
+        event_bus=event_bus,
+        hosting_manager=hosting_manager,
+        chaos_engine=chaos_engine,
+        partition_getter=get_partition,
+        fs_cluster_fetcher=fetch_fs_cluster,
+        storage_overview_fetcher=fetch_storage_overview,
+    )
+
+
+@app.get("/api/overview")
+async def get_cluster_overview(_user: AuthUser = Depends(require_viewer)):
+    """Return managed nodes by role, availability, workloads, open incidents, health bars, and zones."""
+    return await _build_live_overview()
+
+
+@app.get("/api/assistant/explain")
+async def get_assistant_explain(
+    topic: str = Query(default="status"),
+    question: Optional[str] = Query(default=None),
+    _user: AuthUser = Depends(require_viewer),
+):
+    """Rule-based command companion returning explanation, provenance, and optional recovery approval."""
+    clean_topic = topic.strip().lower()
+    if clean_topic not in ASSISTANT_TOPICS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported topic '{topic}'. Expected one of: {', '.join(ASSISTANT_TOPICS)}",
+        )
+    overview_data = await _build_live_overview()
+    return explain_topic(
+        clean_topic,
+        overview=overview_data,
+        events=event_bus.store.get_all(),
+        history=metrics_collector.get_history(seconds=60),
+        partition_state=get_partition(),
+        question=question,
+    )
 
 
 @app.websocket("/ws")

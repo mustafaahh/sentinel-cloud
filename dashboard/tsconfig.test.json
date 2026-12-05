@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "outDir": ".test-dist",
+    "rootDir": ".",
+    "strict": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "lib": ["ES2022", "DOM"]
+  },
+  "include": [
+    "src/types/**/*.ts",
+    "src/lib/auth.ts",
+    "src/lib/modules.ts",
+    "src/lib/sampleData.ts",
+    "src/store/**/*.ts",
+    "tests/**/*.ts"
+  ]
+}

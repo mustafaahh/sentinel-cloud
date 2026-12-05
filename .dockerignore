@@ -1,0 +1,10 @@
+.git
+**/node_modules
+**/dist
+**/.test-dist
+**/__pycache__
+*.pyc
+.pytest_cache
+data
+design
+experiments

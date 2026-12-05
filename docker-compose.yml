@@ -101,12 +101,17 @@ services:
       - sentinel-net
       - sentinel_data
 
-  frontend:
+  dashboard:
     build:
-      context: ./frontend
-    container_name: sentinel-cloud-frontend-1
+      context: .
+      dockerfile: dashboard/Dockerfile
+    image: sentinel-cloud-dashboard:latest
+    container_name: dashboard
+    mem_limit: 64m
     ports:
       - "3000:3000"
+    depends_on:
+      - controller
     networks:
       - sentinel-net
 

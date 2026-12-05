@@ -24,7 +24,7 @@ fs_master/app/, fs_chunk/app/ (Sentinel FS)
 batch_master/app/, batch_worker/app/ (MapReduce) 
 sites/ (hello, portfolio, countdown, vote, arena sample websites for hosting) 
 dashboard/ (React app) 
-tools/ (loadgen, attack scripts, seed_check, chaos helpers, vote_bots) 
+tools/ (loadgen, attack scripts, seed_check, chaos helpers, vote_bots, screens.mjs) 
 tests/ (unit, integration, chaos) 
 experiments/ (runner, results, graphs) 
 docs/ 
@@ -115,6 +115,8 @@ Controller (port 9000):
 - GET /api/arena/status -> blocked_pct, real_user_p95_ms (500ms background canary), availability_pct during attacks, and site_status (holding / under pressure) (public)
 - POST /api/arena/reset -> reset in-memory arena players, stats, and canary history (operator)
 - POST /internal/arena/attempt body: {player_id?, attack_type, blocked} -> internal attempt counter enforcing 50/s per-player fairness limit (operator)
+- GET /api/overview -> managed nodes by role, availability, workloads (apps + batch jobs), open incidents, four health bars (compute CPU, storage use, network latency, gateway load), and zone status (viewer)
+- GET /api/assistant/explain?topic=status|changes|next|recovery -> rule-based explanation with provenance (event ids and metric names) and recovery approval card targeting POST /api/chaos/recover_all (viewer)
 - Control-plane roles (JWT via Authorization: Bearer or WebSocket /ws?token=):
   - public: GET /health, POST /api/auth/login, public status endpoint
   - viewer: every GET endpoint (except /api/audit) and WebSocket /ws
