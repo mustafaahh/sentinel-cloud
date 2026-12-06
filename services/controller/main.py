@@ -73,8 +73,11 @@ try:
     from insights import AnomalyManager, MetricsPersistence
     from overview import build_overview, compute_open_incidents
     from p37_p38_routes import create_p37_p38_router
+    from p39_labs import AutoscaleRampRunner
+    from p39_routes import create_p39_router
     from scheduler_store import ScheduledJobStore
     from security_posture import RuntimeSecurityConfig
+    from vote_lab import VoteLabManager
 except ImportError:
     from app.audit import audit_logger  # type: ignore[no-redef]
     from app.auth import (  # type: ignore[no-redef]
@@ -120,8 +123,11 @@ except ImportError:
     from app.insights import AnomalyManager, MetricsPersistence  # type: ignore[no-redef]
     from app.overview import build_overview, compute_open_incidents  # type: ignore[no-redef]
     from app.p37_p38_routes import create_p37_p38_router  # type: ignore[no-redef]
+    from app.p39_labs import AutoscaleRampRunner  # type: ignore[no-redef]
+    from app.p39_routes import create_p39_router  # type: ignore[no-redef]
     from app.scheduler_store import ScheduledJobStore  # type: ignore[no-redef]
     from app.security_posture import RuntimeSecurityConfig  # type: ignore[no-redef]
+    from app.vote_lab import VoteLabManager  # type: ignore[no-redef]
 
 try:
     from app.scheduler.placement import (
@@ -899,6 +905,7 @@ async def cluster_size_check_loop():
                     asyncio.create_task(replace_chunk_node(chunk_node.name))
 
             await hosting_manager.reconcile_apps()
+            await hosting_manager.evaluate_autoscale(get_node_resource_stats)
 
             if replacement_lock.locked() or autoscaler.is_scaling:
                 continue
@@ -1010,6 +1017,8 @@ async def lifespan(app: FastAPI):
     task_autoscale.cancel()
     task_canary.cancel()
     task_stats.cancel()
+    await vote_lab.stop_all()
+    await ramp_runner.stop()
     await arena_manager.close()
 
 
@@ -1385,6 +1394,8 @@ async def post_demo_reset(_user: AuthUser = Depends(require_operator)):
         except Exception as exc:
             logger.warning("Demo reset container start sweep failed: %s", exc)
     _acknowledged_incidents.clear()
+    await vote_lab.stop_all()
+    await ramp_runner.stop()
     await checker.reset()
     await vote_tracker.reset()
     arena_manager.reset()
@@ -1989,10 +2000,43 @@ async def get_fs_download(name: str, _user: AuthUser = Depends(require_viewer)):
 
 
 # ---------------------------------------------------------------------------
+# P39 Showpiece Labs & One-Click Hosting Extensions
+# ---------------------------------------------------------------------------
+vote_lab = VoteLabManager(
+    vote_tracker=vote_tracker,
+    storage_overview_fetcher=fetch_storage_overview,
+    partition_getter=lambda: get_partition(),
+    storage_config_getter=lambda: dict(_storage_config),
+    node_getter=lambda: nodes,
+)
+ramp_runner = AutoscaleRampRunner(event_adder=lambda **kw: add_event(**kw))
+
+app.include_router(
+    create_p39_router(
+        hosting_manager=hosting_manager,
+        vote_lab=vote_lab,
+        chaos_engine=chaos_engine,
+        arena_manager=arena_manager,
+        autoscaler=autoscaler,
+        metrics_collector=metrics_collector,
+        ramp_runner=ramp_runner,
+    )
+)
+
+
+# ---------------------------------------------------------------------------
 # One-Click Website Hosting Endpoints (P31)
 # ---------------------------------------------------------------------------
 class AppScaleBody(BaseModel):
     replicas: int
+
+
+def _parse_bool_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return bool(val)
 
 
 @app.post("/api/apps")
@@ -2000,7 +2044,7 @@ async def post_deploy_app(
     request: Request,
     _user: AuthUser = Depends(require_operator),
 ):
-    """Deploy a static zip or allowlisted container image as a self-healing hosted app."""
+    """Deploy a static zip, sample site, or allowlisted container image as a self-healing hosted app."""
     content_type = request.headers.get("content-type", "")
     raw_body = await request.body()
     try:
@@ -2010,6 +2054,8 @@ async def post_deploy_app(
             replicas=payload.get("replicas"),
             zip_bytes=payload.get("zip_bytes"),
             image=payload.get("image"),
+            sample=payload.get("sample"),
+            autoscale=_parse_bool_flag(payload.get("autoscale")),
         )
     except HostingError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc

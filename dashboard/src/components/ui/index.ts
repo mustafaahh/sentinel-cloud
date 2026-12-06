@@ -10,6 +10,7 @@ export { ModuleStat } from './ModuleStat.js';
 export { PageHero } from './PageHero.js';
 export { Panel } from './Panel.js';
 export { ProgressBar } from './ProgressBar.js';
+export { QrCode } from './QrCode.js';
 export { SidePanelStack } from './SidePanelStack.js';
 export { Skeleton } from './Skeleton.js';
 export { Stepper } from './Stepper.js';

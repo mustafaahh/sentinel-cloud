@@ -3,18 +3,38 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#0b0a12" />
   <title>Live Vote — Sentinel Cloud</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    rel="stylesheet"
+    href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap"
+  />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
   <main class="vote-shell">
     <header class="vote-header">
-      <span class="eyebrow">SENTINEL CLOUD · ZERO-LOSS VOTE</span>
+      <div class="brand-bar">
+        <div class="brand-left">
+          <div class="brand-mark" aria-hidden="true"></div>
+          <div>
+            <span class="eyebrow">SENTINEL CLOUD · ZERO-LOSS VOTE</span>
+            <div class="brand-sub">QUORUM-BACKED MOBILE POLL</div>
+          </div>
+        </div>
+        <button id="theme-toggle" type="button" class="theme-btn" aria-label="Toggle theme" title="Toggle theme">◐</button>
+      </div>
       <h1 id="poll-question">Loading poll...</h1>
-      <p class="subtitle">Tap an option below. Your vote retries automatically until quorum saves it.</p>
+      <p class="subtitle">Tap an option below. Your vote retries automatically with idempotency until storage quorum saves it.</p>
     </header>
 
     <section class="card" aria-label="Vote options">
+      <div class="section-head">
+        <span class="panel-label">Cast your ballot</span>
+        <span class="mono-pill">QUORUM PROTECTED</span>
+      </div>
       <div id="options-grid" class="options-grid"></div>
       <div id="vote-status" class="vote-status" role="status" aria-live="polite">
         Ready to vote
@@ -23,7 +43,10 @@
 
     <section class="card" aria-label="Live results">
       <div class="results-head">
-        <h2>Live Results</h2>
+        <div>
+          <h2>Live Results</h2>
+          <div class="panel-kicker">1S POLLING · REDIS + QUORUM STORAGE</div>
+        </div>
         <span id="total-votes" class="total-badge">0 votes</span>
       </div>
       <div id="results-chart" class="results-chart"></div>

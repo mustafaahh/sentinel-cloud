@@ -10,6 +10,7 @@ COPY services/controller .
 COPY config.yaml ./config.yaml
 COPY config ./config
 COPY experiments/results ./experiments/results
+COPY services/sites ./sites
 
 EXPOSE 9000
 

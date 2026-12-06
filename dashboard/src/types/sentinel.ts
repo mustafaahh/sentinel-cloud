@@ -392,6 +392,11 @@ export interface SentinelState {
   metricsHistory: MetricsSummary[];
   sla: SlaSnapshot | null;
   overview: OverviewData | null;
+  arenaLeaderboard?: {
+    leaderboard: Array<Record<string, unknown>>;
+    total_players: number;
+    site_status: string;
+  } | null;
   connectionMode: ConnectionMode;
   wsConnected: boolean;
   lastUpdatedAt: string | null;

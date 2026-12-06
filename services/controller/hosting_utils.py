@@ -173,6 +173,57 @@ def build_nginx_context_tar(files: dict[str, bytes]) -> io.BytesIO:
     return buf
 
 
+SAMPLE_SITE_CATALOG: dict[str, dict[str, str]] = {
+    "hello": {"name": "hello", "title": "Hello Sentinel", "desc": "Multi-zone static landing card"},
+    "portfolio": {"name": "portfolio", "title": "Developer Portfolio", "desc": "Responsive project showcase"},
+    "countdown": {"name": "countdown", "title": "Launch Countdown", "desc": "Real-time release countdown timer"},
+    "vote": {"name": "vote", "title": "Live Vote App", "desc": "Zero-loss quorum mobile voting UI"},
+    "arena": {"name": "arena", "title": "Attack Arena App", "desc": "Mobile cyber defense arena UI"},
+}
+
+
+def resolve_sample_sites_dir() -> Optional[Path]:
+    """Locate bundled sample static sites directory inside Docker or repo."""
+    here = Path(__file__).resolve()
+    candidates = [
+        Path("/app/sites"),
+        Path("/app/services/sites"),
+        here.parent / "sites",
+    ]
+    if len(here.parents) > 2:
+        candidates.append(here.parents[2] / "services" / "sites")
+    if len(here.parents) > 1:
+        candidates.append(here.parents[1] / "sites")
+    return next((p for p in candidates if p.is_dir()), None)
+
+
+def list_sample_sites() -> list[dict[str, str]]:
+    """Return available bundled sample sites."""
+    base = resolve_sample_sites_dir()
+    out: list[dict[str, str]] = []
+    for key, meta in SAMPLE_SITE_CATALOG.items():
+        available = bool(base is not None and (base / key).is_dir())
+        out.append({**meta, "available": "true" if available else "false"})
+    return out
+
+
+def zip_sample_site(sample_name: str) -> bytes:
+    """Package one bundled sample site (hello/portfolio/countdown) into static zip bytes."""
+    clean = str(sample_name or "").strip().lower()
+    if clean not in SAMPLE_SITE_CATALOG:
+        raise HostingError(400, f"Unknown sample site '{sample_name}'. Available: {', '.join(SAMPLE_SITE_CATALOG)}")
+    base = resolve_sample_sites_dir()
+    if base is None or not (base / clean).is_dir():
+        raise HostingError(500, f"Sample site '{clean}' assets not found on controller")
+    site_dir = base / clean
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for file_path in sorted(site_dir.rglob("*")):
+            if file_path.is_file():
+                zf.write(file_path, arcname=file_path.relative_to(site_dir).as_posix())
+    return buf.getvalue()
+
+
 def parse_deploy_payload(
     content_type: str,
     raw_body: bytes,
@@ -185,6 +236,8 @@ def parse_deploy_payload(
         "name": qp.get("name"),
         "replicas": qp.get("replicas"),
         "image": qp.get("image"),
+        "sample": qp.get("sample"),
+        "autoscale": qp.get("autoscale"),
         "zip_bytes": None,
     }
 
@@ -204,7 +257,7 @@ def parse_deploy_payload(
             if filename or field_name in ("file", "zip", "archive", "bundle"):
                 if result["zip_bytes"] is None and (payload or filename):
                     result["zip_bytes"] = payload
-            elif field_name in ("name", "replicas", "image"):
+            elif field_name in ("name", "replicas", "image", "sample", "autoscale"):
                 val = payload.decode("utf-8", errors="replace").strip()
                 if val:
                     result[field_name] = val
@@ -212,7 +265,7 @@ def parse_deploy_payload(
 
     if "application/x-www-form-urlencoded" in ct_low:
         parsed = parse_qs(raw_body.decode("utf-8", errors="replace"), keep_blank_values=False)
-        for key in ("name", "replicas", "image"):
+        for key in ("name", "replicas", "image", "sample", "autoscale"):
             if key in parsed and parsed[key]:
                 result[key] = parsed[key][0].strip()
         return result
@@ -224,7 +277,7 @@ def parse_deploy_payload(
             raise HostingError(400, "Invalid JSON request body") from exc
         if not isinstance(body_json, dict):
             raise HostingError(400, "Request body must be a JSON object")
-        for key in ("name", "replicas", "image"):
+        for key in ("name", "replicas", "image", "sample", "autoscale"):
             if key in body_json and body_json[key] is not None:
                 result[key] = body_json[key]
     return result

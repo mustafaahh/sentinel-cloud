@@ -23,6 +23,10 @@ class MetricPoint:
     slope_rps: float = 0.0
     forecast_rps: float = 0.0
     predicted_cpu: float = 0.0
+    lower_rps: float = 0.0
+    upper_rps: float = 0.0
+    lower_cpu: float = 0.0
+    upper_cpu: float = 0.0
 
 
 class LoadPredictor:
@@ -129,6 +133,21 @@ class LoadPredictor:
 
         predicted_cpu = max(0.0, round(pred_cpu, 2))
 
+        # Confidence bounds (lower/upper) from recent RPS/CPU dispersion & slope horizon
+        recent_rps_vals = [p.rps for p in list(self.history)[-10:]] + [rps]
+        rps_mean = sum(recent_rps_vals) / len(recent_rps_vals)
+        rps_std = math.sqrt(sum((v - rps_mean) ** 2 for v in recent_rps_vals) / len(recent_rps_vals))
+        rps_margin = max(2.0 if forecast_rps > 0 or rps > 0 else 0.0, rps_std * 1.5 + abs(slope) * hz * 0.15)
+        lower_rps = max(0.0, round(forecast_rps - rps_margin, 2))
+        upper_rps = round(forecast_rps + rps_margin, 2)
+
+        recent_cpu_vals = [p.cpu for p in list(self.history)[-10:]] + [cpu]
+        cpu_mean = sum(recent_cpu_vals) / len(recent_cpu_vals)
+        cpu_std = math.sqrt(sum((v - cpu_mean) ** 2 for v in recent_cpu_vals) / len(recent_cpu_vals))
+        cpu_margin = max(2.5 if predicted_cpu > 0 or cpu > 0 else 0.0, cpu_std * 1.5 + abs(predicted_cpu - cpu) * 0.25)
+        lower_cpu = max(0.0, round(predicted_cpu - cpu_margin, 2))
+        upper_cpu = round(predicted_cpu + cpu_margin, 2)
+
         point = MetricPoint(
             timestamp=round(now, 2),
             time_iso=datetime.now(timezone.utc).isoformat(),
@@ -138,6 +157,10 @@ class LoadPredictor:
             slope_rps=slope_round,
             forecast_rps=forecast_rps,
             predicted_cpu=predicted_cpu,
+            lower_rps=lower_rps,
+            upper_rps=upper_rps,
+            lower_cpu=lower_cpu,
+            upper_cpu=upper_cpu,
         )
         self.history.append(point)
         return point
@@ -151,6 +174,10 @@ class LoadPredictor:
                 "current_cpu": 0.0,
                 "forecast_rps": 0.0,
                 "predicted_cpu": 0.0,
+                "lower_rps": 0.0,
+                "upper_rps": 0.0,
+                "lower_cpu": 0.0,
+                "upper_cpu": 0.0,
                 "slope_rps": 0.0,
                 "ema_rps": 0.0,
                 "horizon_s": hz,
@@ -162,6 +189,10 @@ class LoadPredictor:
             "current_cpu": latest.cpu,
             "forecast_rps": latest.forecast_rps,
             "predicted_cpu": latest.predicted_cpu,
+            "lower_rps": latest.lower_rps,
+            "upper_rps": latest.upper_rps,
+            "lower_cpu": latest.lower_cpu,
+            "upper_cpu": latest.upper_cpu,
             "slope_rps": latest.slope_rps,
             "ema_rps": latest.ema_rps,
             "horizon_s": hz,
@@ -176,6 +207,8 @@ class LoadPredictor:
             d = asdict(pt)
             d["actual_rps"] = pt.rps
             d["actual_cpu"] = pt.cpu
+            d["lower"] = pt.lower_cpu
+            d["upper"] = pt.upper_cpu
             d["slope"] = pt.slope_rps
             d["horizon_s"] = self.horizon_s
             res.append(d)

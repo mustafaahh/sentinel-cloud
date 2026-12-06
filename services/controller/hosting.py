@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
 import logging
 import os
 from pathlib import Path
@@ -40,22 +39,28 @@ from hosting_recovery import (
     kill_hosted_replica,
     reconcile_hosted_apps,
     recover_failed_app_replica,
-    scale_hosted_app,
     startup_sync_apps,
 )
 from hosting_store import (
     HostedApp,
+    HostingReleaseStore,
     parse_replica_count,
     replica_sort_key,
     resolve_apps_store_path,
     save_apps_store,
     serialize_app,
 )
+from hosting_releases import (
+    deploy_hosted_app,
+    evaluate_apps_autoscale,
+    rollback_hosted_app,
+    scale_hosted_app_and_record,
+    set_hosted_app_autoscale,
+)
 from hosting_utils import (
     HostingError,
     build_nginx_context_tar,
     validate_and_extract_static_zip,
-    validate_app_name,
 )
 
 logger = logging.getLogger("controller.hosting")
@@ -96,6 +101,8 @@ class HostingManager:
         self.health_timeout_s = health_timeout_s
         self._apps: dict[str, HostedApp] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        self.release_store = HostingReleaseStore(self.apps_store_path)
+        self._last_autoscale_ts: dict[str, float] = {}
 
     def _get_lock(self, name: str) -> asyncio.Lock:
         return self._locks.setdefault(name, asyncio.Lock())
@@ -228,55 +235,24 @@ class HostingManager:
         return "image", clean_image
 
     async def deploy_app(
-        self, *, name: Optional[str], replicas: Any = None, zip_bytes: Optional[bytes] = None, image: Optional[str] = None
+        self,
+        *,
+        name: Optional[str],
+        replicas: Any = None,
+        zip_bytes: Optional[bytes] = None,
+        image: Optional[str] = None,
+        sample: Optional[str] = None,
+        autoscale: bool = False,
     ) -> dict[str, Any]:
-        clean_name = validate_app_name(name)
-        cfg = self._cfg()
-        if clean_name in self._apps:
-            raise HostingError(409, f"App '{clean_name}' already exists")
-        if len(self._apps) >= cfg["max_apps"]:
-            raise HostingError(400, f"Maximum of {cfg['max_apps']} hosted apps reached")
-        target_replicas = parse_replica_count(replicas, cfg["default_replicas"], cfg["max_replicas"])
-        client = self.docker_client_getter()
-        if client is None:
-            raise HostingError(500, "Docker client unavailable")
-
-        source, resolved_image = await self._prepare_image(clean_name, zip_bytes, image, cfg, client)
-        app = HostedApp(clean_name, target_replicas, source, resolved_image, datetime.now(timezone.utc).isoformat(), 1)
-        created_names: list[str] = []
-        async with self._get_lock(clean_name):
-            if clean_name in self._apps:
-                raise HostingError(409, f"App '{clean_name}' already exists")
-            if len(self._apps) >= cfg["max_apps"]:
-                raise HostingError(400, f"Maximum of {cfg['max_apps']} hosted apps reached")
-            try:
-                for _ in range(target_replicas):
-                    created_names.append(await self._spawn_replica(app))
-                if not all(await asyncio.gather(*(self._wait_replica_healthy(c) for c in created_names))):
-                    raise HostingError(500, f"App '{clean_name}' replicas failed health checks")
-                self._apps[clean_name] = app
-                self._save()
-                await asyncio.to_thread(self._sync_app_nginx, clean_name)
-                await self._wait_for_gateway_route(clean_name)
-            except Exception:
-                self._apps.pop(clean_name, None)
-                remove_app_nginx_conf(clean_name, apps_dir=self.apps_conf_dir)
-                for cname in created_names:
-                    await asyncio.to_thread(remove_container_safe, client, cname)
-                    self.node_getter().pop(cname, None)
-                if source == "zip":
-                    await asyncio.to_thread(remove_app_image, client, resolved_image)
-                raise
-
-        payload = serialize_app(app, self._app_nodes(clean_name))
-        self.event_adder(
-            event_type="app_deployed",
-            node=clean_name,
-            message=f"App {clean_name} deployed with {target_replicas} replicas ({source})",
-            severity="info",
-            data={"app": clean_name, "replicas": target_replicas, "source": source, "image": resolved_image, "url": payload["url"]},
+        return await deploy_hosted_app(
+            self,
+            name=name,
+            replicas=replicas,
+            zip_bytes=zip_bytes,
+            image=image,
+            sample=sample,
+            autoscale=autoscale,
         )
-        return payload
 
     async def delete_app(self, name: str) -> dict[str, Any]:
         return await delete_hosted_app(self, name)
@@ -285,7 +261,19 @@ class HostingManager:
         return await kill_hosted_replica(self, name, replica=replica)
 
     async def scale_app(self, name: str, replicas: int) -> dict[str, Any]:
-        return await scale_hosted_app(self, name, replicas)
+        return await scale_hosted_app_and_record(self, name, replicas)
+
+    def list_releases(self, name: Optional[str] = None) -> list[dict[str, Any]]:
+        return self.release_store.list_releases(name)
+
+    async def rollback_app(self, name: str, *, release_id: Optional[str] = None, version: Optional[int] = None) -> dict[str, Any]:
+        return await rollback_hosted_app(self, name, release_id=release_id, version=version)
+
+    async def set_autoscale(self, name: str, enabled: bool) -> dict[str, Any]:
+        return await set_hosted_app_autoscale(self, name, enabled)
+
+    async def evaluate_autoscale(self, stats_getter: Callable[[str], Optional[dict[str, Any]]]) -> None:
+        await evaluate_apps_autoscale(self, stats_getter, last_scaled=self._last_autoscale_ts)
 
     async def recover_failed_replica(self, failed_node_name: str) -> bool:
         return await recover_failed_app_replica(self, failed_node_name)

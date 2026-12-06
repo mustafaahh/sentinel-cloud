@@ -3,15 +3,31 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#0b0a12" />
   <title>Attack Arena — Sentinel Cloud</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    rel="stylesheet"
+    href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap"
+  />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
   <main class="arena-shell">
     <header class="arena-header">
       <div class="header-top">
-        <span class="eyebrow">SENTINEL CLOUD · ATTACK ARENA</span>
-        <span id="site-status-pill" class="status-pill holding">holding</span>
+        <div class="brand-left">
+          <div class="brand-mark" aria-hidden="true"></div>
+          <div>
+            <span class="eyebrow">SENTINEL CLOUD · ATTACK ARENA</span>
+            <div class="brand-sub">CYBER RANGE · 50/S FAIRNESS CAP</div>
+          </div>
+        </div>
+        <div class="header-controls">
+          <span id="site-status-pill" class="status-pill holding">holding</span>
+          <button id="theme-toggle" type="button" class="theme-btn" aria-label="Toggle theme" title="Toggle theme">◐</button>
+        </div>
       </div>
       <h1>Attack Arena</h1>
       <p class="subtitle">Join with a handle, hold any attack button to stress the defences, and climb the live leaderboard.</p>
@@ -52,7 +68,7 @@
 
     <section id="attack-card" class="card" aria-label="Attack controls" hidden>
       <div class="player-bar">
-        <div>
+        <div class="player-id-wrap">
           <span class="player-tag" id="player-handle">Player</span>
           <span class="player-sub" id="player-id-label"></span>
         </div>
@@ -70,19 +86,19 @@
 
       <div class="attack-grid">
         <button type="button" class="attack-btn" data-attack="flood">
-          <span class="atk-title">Flood</span>
+          <span class="atk-head"><span class="atk-title">Flood</span><span class="atk-badge high">HIGH</span></span>
           <span class="atk-sub">Rate-limit burst (hold)</span>
         </button>
         <button type="button" class="attack-btn" data-attack="bruteforce">
-          <span class="atk-title">Bruteforce</span>
+          <span class="atk-head"><span class="atk-title">Bruteforce</span><span class="atk-badge med">MEDIUM</span></span>
           <span class="atk-sub">Login lockout (hold)</span>
         </button>
         <button type="button" class="attack-btn" data-attack="oversize">
-          <span class="atk-title">Oversize</span>
+          <span class="atk-head"><span class="atk-title">Oversize</span><span class="atk-badge high">HIGH</span></span>
           <span class="atk-sub">Payload &gt; 4 KB (hold)</span>
         </button>
         <button type="button" class="attack-btn" data-attack="injection">
-          <span class="atk-title">Injection</span>
+          <span class="atk-head"><span class="atk-title">Injection</span><span class="atk-badge crit">CRITICAL</span></span>
           <span class="atk-sub">Malformed keys (hold)</span>
         </button>
       </div>
@@ -94,7 +110,10 @@
 
     <section class="card" aria-label="Live leaderboard">
       <div class="section-head">
-        <h2>Top 10 Leaderboard</h2>
+        <div>
+          <h2>Top 10 Leaderboard</h2>
+          <div class="panel-kicker">LIVE SCORE = BLOCKED + 10 PTS/S PRESSURE</div>
+        </div>
         <span id="player-count" class="muted-badge">0 players</span>
       </div>
       <div id="leaderboard-list" class="leaderboard-list">

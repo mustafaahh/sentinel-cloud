@@ -133,6 +133,11 @@ Controller (port 9000):
 - GET /api/replay?from=&to= -> historical metrics persisted every 2s to /data/metrics.jsonl, events, and incident windows for replay (viewer)
 - GET /api/experiments/results -> CSV experiment outputs from experiments/results/ (viewer)
 - GET /api/public/status -> sanitized public cluster status, components, zones, active incidents, and sparkline (public, no login)
+- GET /api/public/lan-address -> reachable LAN IP/URLs for mobile QR codes (public, no login)
+- GET /api/apps/samples, GET /api/apps/releases, POST /api/apps/{name}/autoscale, POST /api/apps/{name}/rollback -> bundled sample sites, hosted app release history, per-app CPU autoscaling toggle, and release rollback (GET viewer; POST operator)
+- GET /api/vote/results, POST /api/vote/cast-batch, POST /api/vote/bots, POST /api/vote/break-storage, POST /api/vote/restore -> Live Vote consensus chamber replica responses, batch vote runner, continuous bot toggle, and storage partition/restore controls (GET viewer; POST operator)
+- POST /api/arena/simulate -> execute controlled Attack Arena probes against Gateway /arena/attack/{type} (operator)
+- POST /api/autoscale/simulate, POST /api/autoscale/ramp -> Predictive Scaling what-if capacity simulator and live RPS ramp runner (operator; GET /api/autoscale/forecast extended with lower/upper confidence bounds)
 - Control-plane roles (JWT via Authorization: Bearer or WebSocket /ws?token=):
   - public: GET /health, POST /api/auth/login, public status endpoint
   - viewer: every GET endpoint (except /api/audit) and WebSocket /ws

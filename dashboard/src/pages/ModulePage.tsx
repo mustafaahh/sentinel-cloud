@@ -14,6 +14,10 @@ import { SchedulerLabPage } from './SchedulerLabPage.js';
 import { TenantsSlaPage } from './TenantsSlaPage.js';
 import { SecurityCenterPage } from './SecurityCenterPage.js';
 import { InsightsPage } from './InsightsPage.js';
+import { DeployPage } from './DeployPage.js';
+import { VotePage } from './VotePage.js';
+import { ArenaPage } from './ArenaPage.js';
+import { ScalingPage } from './ScalingPage.js';
 
 export interface ModulePageProps {
   moduleDef: ModuleDef;
@@ -138,6 +142,54 @@ export const ModulePage: React.FC<ModulePageProps> = ({
   if (moduleDef.id === 'insights') {
     return (
       <InsightsPage
+        moduleDef={moduleDef}
+        session={session}
+        state={state}
+        onNotify={onNotify}
+        onUnauthorized={onUnauthorized}
+      />
+    );
+  }
+
+  if (moduleDef.id === 'deploy') {
+    return (
+      <DeployPage
+        moduleDef={moduleDef}
+        session={session}
+        state={state}
+        onNotify={onNotify}
+        onUnauthorized={onUnauthorized}
+      />
+    );
+  }
+
+  if (moduleDef.id === 'vote') {
+    return (
+      <VotePage
+        moduleDef={moduleDef}
+        session={session}
+        state={state}
+        onNotify={onNotify}
+        onUnauthorized={onUnauthorized}
+      />
+    );
+  }
+
+  if (moduleDef.id === 'arena') {
+    return (
+      <ArenaPage
+        moduleDef={moduleDef}
+        session={session}
+        state={state}
+        onNotify={onNotify}
+        onUnauthorized={onUnauthorized}
+      />
+    );
+  }
+
+  if (moduleDef.id === 'scaling') {
+    return (
+      <ScalingPage
         moduleDef={moduleDef}
         session={session}
         state={state}

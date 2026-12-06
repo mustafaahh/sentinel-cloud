@@ -16,12 +16,40 @@
   var activeOptions = [];
   var isSubmitting = false;
 
+  var themeToggle = document.getElementById("theme-toggle");
+  function applyTheme(next) {
+    document.documentElement.dataset.theme = next;
+    if (themeToggle) {
+      themeToggle.textContent = next === "light" ? "◑" : "◐";
+    }
+    try {
+      window.localStorage.setItem("sentinel_theme", next);
+    } catch (_) {}
+  }
+  try {
+    var storedTheme = window.localStorage.getItem("sentinel_theme");
+    if (storedTheme === "light" || storedTheme === "dark") {
+      applyTheme(storedTheme);
+    }
+  } catch (_) {}
+  if (themeToggle) {
+    themeToggle.addEventListener("click", function () {
+      var cur = document.documentElement.dataset.theme === "light" ? "light" : "dark";
+      applyTheme(cur === "light" ? "dark" : "light");
+    });
+  }
+
   function resolveGatewayBase() {
     var loc = window.location;
     if (loc.hostname.endsWith(".localhost") && loc.hostname !== "localhost") {
       return loc.protocol + "//localhost" + (loc.port ? ":" + loc.port : "");
     }
-    if (loc.port === "8080" || loc.hostname === "localhost" || loc.hostname === "127.0.0.1") {
+    if (
+      loc.pathname.indexOf("/apps/") === 0 ||
+      loc.port === "8080" ||
+      loc.hostname === "localhost" ||
+      loc.hostname === "127.0.0.1"
+    ) {
       return "";
     }
     return "http://localhost:8080";

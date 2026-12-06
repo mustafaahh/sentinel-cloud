@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from dataclasses import asdict, dataclass
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any, Optional
+import uuid
 
 from hosting_utils import HostingError
 
@@ -23,6 +26,9 @@ class HostedApp:
     image: str
     created_at: str
     next_index: int = 1
+    autoscale: bool = False
+    version: int = 1
+    sample: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -57,6 +63,9 @@ def load_apps_store(path: Path) -> dict[str, HostedApp]:
                         image=str(item["image"]),
                         created_at=str(item.get("created_at", "")),
                         next_index=int(item.get("next_index", 1)),
+                        autoscale=bool(item.get("autoscale", False)),
+                        version=int(item.get("version", 1)),
+                        sample=item.get("sample"),
                     )
     except Exception as exc:
         logger.warning("Failed to load apps store %s: %s", path, exc)
@@ -121,6 +130,9 @@ def serialize_app(app: HostedApp, replicas: list[Any]) -> dict[str, Any]:
         "source": app.source,
         "image": app.image,
         "created_at": app.created_at,
+        "autoscale": bool(app.autoscale),
+        "version": int(app.version),
+        "sample": app.sample,
         **build_public_links(app.name),
         "containers": [
             {
@@ -132,3 +144,151 @@ def serialize_app(app: HostedApp, replicas: list[Any]) -> dict[str, Any]:
             for n in replicas
         ],
     }
+
+
+@dataclass
+class ReleaseRecord:
+    id: str
+    app_name: str
+    version: int
+    action: str
+    source: str
+    image: str
+    replicas: int
+    status: str
+    timestamp: str
+    ts_epoch: float
+    sample: Optional[str] = None
+    snapshot_path: Optional[str] = None
+    note: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class HostingReleaseStore:
+    """Persists hosted app release history and zip snapshots for rollback."""
+
+    def __init__(self, apps_store_path: Path, max_records: int = 100) -> None:
+        self.releases_path = apps_store_path.parent / "app_releases.json"
+        self.snapshots_dir = apps_store_path.parent / "app_snapshots"
+        self.max_records = max_records
+        self._records: list[ReleaseRecord] = []
+        self._load()
+
+    def _load(self) -> None:
+        if not self.releases_path.is_file():
+            return
+        try:
+            raw = json.loads(self.releases_path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                self._records = [
+                    ReleaseRecord(
+                        id=str(item.get("id") or f"rel-{idx}"),
+                        app_name=str(item["app_name"]),
+                        version=int(item.get("version", 1)),
+                        action=str(item.get("action", "deploy")),
+                        source=str(item.get("source", "image")),
+                        image=str(item.get("image", "")),
+                        replicas=int(item.get("replicas", 1)),
+                        status=str(item.get("status", "success")),
+                        timestamp=str(item.get("timestamp", "")),
+                        ts_epoch=float(item.get("ts_epoch", 0.0)),
+                        sample=item.get("sample"),
+                        snapshot_path=item.get("snapshot_path"),
+                        note=str(item.get("note", "")),
+                    )
+                    for idx, item in enumerate(raw)
+                    if isinstance(item, dict) and item.get("app_name")
+                ]
+        except Exception as exc:
+            logger.warning("Failed to load release store %s: %s", self.releases_path, exc)
+
+    def _save(self) -> None:
+        try:
+            self.releases_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = [r.to_dict() for r in self._records[-self.max_records :]]
+            self.releases_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception as exc:
+            logger.warning("Failed to save release store %s: %s", self.releases_path, exc)
+
+    def record_release(
+        self,
+        *,
+        app_name: str,
+        version: int,
+        action: str,
+        source: str,
+        image: str,
+        replicas: int,
+        sample: Optional[str] = None,
+        status: str = "success",
+        note: str = "",
+        zip_bytes: Optional[bytes] = None,
+        snapshot_path: Optional[str] = None,
+    ) -> ReleaseRecord:
+        resolved_snapshot = snapshot_path
+        if zip_bytes is not None:
+            try:
+                self.snapshots_dir.mkdir(parents=True, exist_ok=True)
+                snap_file = self.snapshots_dir / f"{app_name}-v{version}-{uuid.uuid4().hex[:6]}.zip"
+                snap_file.write_bytes(zip_bytes)
+                resolved_snapshot = str(snap_file)
+            except Exception as exc:
+                logger.warning("Failed to write snapshot for %s v%s: %s", app_name, version, exc)
+        rec = ReleaseRecord(
+            id=f"rel_{uuid.uuid4().hex[:8]}",
+            app_name=app_name,
+            version=int(version),
+            action=action,
+            source=source,
+            image=image,
+            replicas=int(replicas),
+            status=status,
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            ts_epoch=round(time.time(), 3),
+            sample=sample,
+            snapshot_path=resolved_snapshot,
+            note=note,
+        )
+        self._records.append(rec)
+        if len(self._records) > self.max_records:
+            self._records = self._records[-self.max_records :]
+        self._save()
+        return rec
+
+    def list_releases(self, app_name: Optional[str] = None, limit: int = 40) -> list[dict[str, Any]]:
+        items = [r for r in self._records if r.app_name == app_name] if app_name else self._records
+        return [r.to_dict() for r in reversed(items[-limit:])]
+
+    def get_rollback_target(
+        self,
+        app_name: str,
+        *,
+        release_id: Optional[str] = None,
+        version: Optional[int] = None,
+        current_version: Optional[int] = None,
+    ) -> Optional[ReleaseRecord]:
+        app_records = [r for r in self._records if r.app_name == app_name and r.status == "success"]
+        if release_id:
+            return next((r for r in reversed(app_records) if r.id == release_id), None)
+        if version is not None:
+            matching = [r for r in reversed(app_records) if r.version == int(version)]
+            if not matching:
+                return None
+            with_snap = next((r for r in matching if r.snapshot_path or r.sample), None)
+            return with_snap or matching[0]
+        if len(app_records) < 2:
+            return None
+        if current_version is not None:
+            prior = [r for r in app_records if r.version < int(current_version)]
+            if prior:
+                return prior[-1]
+        return app_records[-2]
+
+    @staticmethod
+    def load_snapshot(snapshot_path: Optional[str]) -> Optional[bytes]:
+        if not snapshot_path:
+            return None
+        p = Path(snapshot_path)
+        return p.read_bytes() if p.is_file() else None

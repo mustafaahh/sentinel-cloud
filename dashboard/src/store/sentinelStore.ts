@@ -35,6 +35,14 @@ export type SentinelAction =
   | { type: 'UPDATE_OVERVIEW'; overview: OverviewData }
   | { type: 'UPDATE_METRICS'; metrics: MetricsSummary; history?: MetricsSummary[] }
   | { type: 'UPDATE_SLA'; sla: SlaSnapshot }
+  | {
+      type: 'WS_ARENA_LEADERBOARD';
+      payload: {
+        leaderboard: Array<Record<string, unknown>>;
+        total_players: number;
+        site_status: string;
+      };
+    }
   | { type: 'SET_ERROR'; error: string | null }
   | { type: 'RESET_STORE' };
 
@@ -45,6 +53,7 @@ export const INITIAL_SENTINEL_STATE: SentinelState = {
   metricsHistory: [],
   sla: null,
   overview: null,
+  arenaLeaderboard: null,
   connectionMode: 'connecting',
   wsConnected: false,
   lastUpdatedAt: null,
@@ -167,6 +176,13 @@ export function sentinelReducer(state: SentinelState, action: SentinelAction): S
         sla: action.sla,
       };
     }
+    case 'WS_ARENA_LEADERBOARD': {
+      return {
+        ...state,
+        arenaLeaderboard: action.payload,
+        lastUpdatedAt: new Date().toISOString(),
+      };
+    }
     case 'SET_ERROR': {
       return {
         ...state,
@@ -252,6 +268,15 @@ export class SentinelWsClient {
             this.onAction({ type: 'WS_EVENT', event: msg.payload as SentinelEvent });
           } else if (msg.type === 'node' && msg.payload) {
             this.onAction({ type: 'WS_NODE', node: msg.payload as NodeInfo });
+          } else if (msg.type === 'arena_leaderboard' && msg.payload && typeof msg.payload === 'object') {
+            this.onAction({
+              type: 'WS_ARENA_LEADERBOARD',
+              payload: msg.payload as {
+                leaderboard: Array<Record<string, unknown>>;
+                total_players: number;
+                site_status: string;
+              },
+            });
           }
         } catch {
           // Ignore malformed frame
