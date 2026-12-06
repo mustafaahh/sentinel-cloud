@@ -58,8 +58,9 @@ export const DeployPage: React.FC<DeployPageProps> = ({
   const formRef = useRef<HTMLFormElement | null>(null);
 
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [apps, setApps] = useState<HostedAppRecord[]>(() => (isSim ? SAMPLE_HOSTED_APPS : []));
-  const [samples, setSamples] = useState<SampleSiteInfo[]>(SAMPLE_APP_SAMPLES);
+  const [samples, setSamples] = useState<SampleSiteInfo[]>(() => (isSim ? SAMPLE_APP_SAMPLES : []));
   const [releases, setReleases] = useState<AppReleaseRecord[]>(() => (isSim ? SAMPLE_APP_RELEASES : []));
   const [lanInfo, setLanInfo] = useState<PublicLanAddress>(SAMPLE_LAN_ADDRESS);
 
@@ -74,11 +75,14 @@ export const DeployPage: React.FC<DeployPageProps> = ({
   const [deployStage, setDeployStage] = useState<number>(isSim ? 5 : 0);
   const [deployProgress, setDeployProgress] = useState<number>(isSim ? 100 : 0);
   const [deploying, setDeploying] = useState(false);
+  const deployingRef = useRef(false);
+  deployingRef.current = deploying;
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
   const loadAll = useCallback(
     async (showToast = false, quiet = false) => {
       if (isSim || !session.token) {
+        setLoadError(null);
         setApps(SAMPLE_HOSTED_APPS);
         setSamples(SAMPLE_APP_SAMPLES);
         setReleases(SAMPLE_APP_RELEASES);
@@ -91,31 +95,40 @@ export const DeployPage: React.FC<DeployPageProps> = ({
       try {
         const [appsRes, samplesRes, relRes, lanRes] = await Promise.all([
           fetchHostedApps(session.token),
-          fetchAppSamples(session.token).catch(() => ({ samples: SAMPLE_APP_SAMPLES })),
-          fetchAppReleases(session.token).catch(() => ({ releases: [], count: 0 })),
-          fetchLanAddress().catch(() => SAMPLE_LAN_ADDRESS),
+          fetchAppSamples(session.token),
+          fetchAppReleases(session.token),
+          fetchLanAddress(),
         ]);
-        setApps(appsRes);
-        setSamples(samplesRes.samples?.length ? samplesRes.samples : SAMPLE_APP_SAMPLES);
-        setReleases(relRes.releases ?? []);
+        const nextApps = Array.isArray(appsRes) ? appsRes : [];
+        const nextSamples = samplesRes.samples ?? [];
+        const nextReleases = relRes.releases ?? [];
+        setLoadError(null);
+        setApps(nextApps);
+        setSamples(nextSamples);
+        setReleases(nextReleases);
         setLanInfo(lanRes);
-        if (!deploying) {
-          setDeployStage(appsRes.length > 0 ? 5 : 0);
-          setDeployProgress(appsRes.length > 0 ? 100 : 0);
+        if (nextSamples.length > 0) {
+          setSelectedSample((cur) => (nextSamples.some((s) => s.name === cur) ? cur : nextSamples[0].name));
+        }
+        if (!deployingRef.current) {
+          setDeployStage(nextApps.length > 0 ? 5 : 0);
+          setDeployProgress(nextApps.length > 0 ? 100 : 0);
         }
         if (showToast) {
-          onNotify('Deployments refreshed', `${appsRes.length} hosted apps and ${relRes.releases?.length ?? 0} releases loaded.`, 'green');
+          onNotify('Deployments refreshed', `${nextApps.length} hosted apps and ${nextReleases.length} releases loaded.`, 'green');
         }
       } catch (err) {
         if (err instanceof ApiError && err.isUnauthorized) return onUnauthorized();
+        const msg = err instanceof Error ? err.message : 'Error loading hosted apps from controller';
+        setLoadError(msg);
         if (showToast) {
-          onNotify('Load failed', err instanceof Error ? err.message : 'Error loading apps', 'red');
+          onNotify('Load failed', msg, 'red');
         }
       } finally {
         if (!quiet) setLoading(false);
       }
     },
-    [isSim, session.token, deploying, onNotify, onUnauthorized]
+    [isSim, session.token, onNotify, onUnauthorized]
   );
 
   useEffect(() => {
@@ -357,6 +370,13 @@ export const DeployPage: React.FC<DeployPageProps> = ({
         badgeText={isSim ? 'SIMULATED' : undefined}
       />
 
+      {loadError && !isSim && (
+        <div className="zero-loss-banner bad" role="alert" style={{ marginBottom: 14 }}>
+          <strong>⚠ Unable to load live hosting data</strong>
+          <span>{loadError}</span>
+        </div>
+      )}
+
       <div className="kpi-trio">
         <ModuleStat
           label="Hosted apps"
@@ -432,24 +452,30 @@ export const DeployPage: React.FC<DeployPageProps> = ({
             </div>
 
             {sourceKind === 'sample' && (
-              <div className="sample-cards-grid">
-                {samples.map((s) => (
-                  <button
-                    key={s.name}
-                    type="button"
-                    className={`sample-choice ${selectedSample === s.name ? 'active' : ''}`}
-                    onClick={() => {
-                      setSelectedSample(s.name);
-                      if (!appName || samples.some((x) => x.name === appName || `${x.name}-demo` === appName)) {
-                        setAppName(s.name);
-                      }
-                    }}
-                  >
-                    <strong>{s.title}</strong>
-                    <small>{s.desc}</small>
-                  </button>
-                ))}
-              </div>
+              samples.length === 0 ? (
+                <div className="empty-note">
+                  {loading ? 'Loading bundled sample sites from controller...' : 'No sample site templates reported by controller.'}
+                </div>
+              ) : (
+                <div className="sample-cards-grid">
+                  {samples.map((s) => (
+                    <button
+                      key={s.name}
+                      type="button"
+                      className={`sample-choice ${selectedSample === s.name ? 'active' : ''}`}
+                      onClick={() => {
+                        setSelectedSample(s.name);
+                        if (!appName || samples.some((x) => x.name === appName || `${x.name}-demo` === appName)) {
+                          setAppName(s.name);
+                        }
+                      }}
+                    >
+                      <strong>{s.title}</strong>
+                      <small>{s.desc}</small>
+                    </button>
+                  ))}
+                </div>
+              )
             )}
 
             {sourceKind === 'zip' && (

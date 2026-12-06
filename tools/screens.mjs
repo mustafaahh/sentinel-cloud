@@ -22,10 +22,10 @@ const ROUTES = [
   { id: 'tenants', title: 'Tenant and SLA Command Center' },
   { id: 'security', title: 'Advanced Cyber Defense Center' },
   { id: 'insights', title: 'Predictive Intelligence' },
-  { id: 'deploy', title: 'One-Click Deploy' },
-  { id: 'vote', title: 'Live Vote' },
+  { id: 'deploy', title: 'Release Control' },
+  { id: 'vote', title: 'Live Vote and Consensus Lab' },
   { id: 'arena', title: 'Attack Arena' },
-  { id: 'scaling', title: 'Predictive Scaling' },
+  { id: 'scaling', title: 'Predictive Scaling Center' },
 ];
 
 const VIEWPORTS = [
@@ -353,6 +353,31 @@ async function main() {
       }
     }
     await page.screenshot({ path: path.join(SCREENS_DIR, 'insights-1440-full.png'), fullPage: true });
+
+    // Showpiece checks (P39): Deploy, Vote, Arena, Scaling
+    for (const [routeId, selector] of [
+      ['deploy', '.deploy-form'],
+      ['vote', '.vote-ring'],
+      ['arena', '.scenario-grid'],
+      ['scaling', '.compare-metrics-row'],
+    ]) {
+      await page.evaluate((id) => {
+        window.location.hash = `#/${id}`;
+      }, routeId);
+      await page.waitForSelector(selector, { timeout: 6000 });
+      await page.waitForTimeout(450);
+      const placeholderCount = await page.locator('text=will be interactive when this module workspace is enabled').count();
+      if (placeholderCount > 0) {
+        overflowFailures.push(`${routeId} unexpectedly displayed placeholder message`);
+      }
+      if (!ALLOW_SIMULATION) {
+        const alertCount = await page.locator('[role="alert"]:has-text("Unable to load live")').count();
+        if (alertCount > 0) {
+          overflowFailures.push(`${routeId} showed live load error banner`);
+        }
+      }
+      await page.screenshot({ path: path.join(SCREENS_DIR, `${routeId}-1440-full.png`), fullPage: true });
+    }
 
     // Public /status page checks without login (P38)
     const statusCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });

@@ -45,6 +45,34 @@ function replicaTone(state: string, reachable: boolean): 'ok' | 'warn' | 'bad' {
   return 'ok';
 }
 
+const EMPTY_LIVE_VOTE_RESULTS: VoteLabResults = {
+  poll: 'demo',
+  question: 'Which cloud capability matters most?',
+  options: ['Self-healing', 'Zero-loss storage', 'Auto-scaling', 'DDoS defence'],
+  counts: {},
+  total: 0,
+  acks: 0,
+  nodes_answered: [],
+  quorum_met: true,
+  served_by: 'gateway',
+  bots_enabled: false,
+  bots_cast: 0,
+  active_batches: 0,
+  storage_config: { n: 3, w: 2, r: 2, mode: 'strong' },
+  partition: { active: false, groups: [] },
+  replicas: [],
+};
+
+const EMPTY_LIVE_VOTE_INTEGRITY: VoteIntegrityReport = {
+  poll: 'demo',
+  intended: 0,
+  stored: 0,
+  lost: 0,
+  duplicates_rejected: 0,
+  pending: 0,
+  storage_nodes_answered: 0,
+};
+
 export const VotePage: React.FC<VotePageProps> = ({
   moduleDef,
   session,
@@ -56,15 +84,21 @@ export const VotePage: React.FC<VotePageProps> = ({
   const canOp = canOperate(session);
 
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [results, setResults] = useState<VoteLabResults>(SAMPLE_VOTE_RESULTS);
-  const [integrity, setIntegrity] = useState<VoteIntegrityReport>(SAMPLE_VOTE_INTEGRITY);
+  const [results, setResults] = useState<VoteLabResults>(() =>
+    isSim ? SAMPLE_VOTE_RESULTS : EMPTY_LIVE_VOTE_RESULTS
+  );
+  const [integrity, setIntegrity] = useState<VoteIntegrityReport>(() =>
+    isSim ? SAMPLE_VOTE_INTEGRITY : EMPTY_LIVE_VOTE_INTEGRITY
+  );
   const [lanInfo, setLanInfo] = useState<PublicLanAddress>(SAMPLE_LAN_ADDRESS);
-  const [voteAppHosted, setVoteAppHosted] = useState<boolean>(true);
+  const [voteAppHosted, setVoteAppHosted] = useState<boolean>(() => isSim);
 
   const loadAll = useCallback(
     async (showToast = false, quiet = false) => {
       if (isSim || !session.token) {
+        setLoadError(null);
         setResults(SAMPLE_VOTE_RESULTS);
         setIntegrity(SAMPLE_VOTE_INTEGRITY);
         setLanInfo(SAMPLE_LAN_ADDRESS);
@@ -76,20 +110,23 @@ export const VotePage: React.FC<VotePageProps> = ({
         const [resData, intData, lanData, appsData] = await Promise.all([
           fetchVoteResults(session.token, 'demo'),
           fetchVoteIntegrity(session.token, 'demo'),
-          fetchLanAddress().catch(() => SAMPLE_LAN_ADDRESS),
-          fetchHostedApps(session.token).catch(() => []),
+          fetchLanAddress(),
+          fetchHostedApps(session.token),
         ]);
+        setLoadError(null);
         setResults(resData);
         setIntegrity(intData);
         setLanInfo(lanData);
-        setVoteAppHosted(appsData.some((a) => a.name === 'vote'));
+        setVoteAppHosted(Array.isArray(appsData) && appsData.some((a) => a.name === 'vote'));
         if (showToast) {
           onNotify('Vote Lab refreshed', `${resData.total} stored votes · ${intData.lost} lost.`, 'green');
         }
       } catch (err) {
         if (err instanceof ApiError && err.isUnauthorized) return onUnauthorized();
+        const msg = err instanceof Error ? err.message : 'Failed to fetch live voting data';
+        setLoadError(msg);
         if (showToast) {
-          onNotify('Vote refresh failed', err instanceof Error ? err.message : 'Error', 'red');
+          onNotify('Vote refresh failed', msg, 'red');
         }
       } finally {
         if (!quiet) setLoading(false);
@@ -246,10 +283,10 @@ export const VotePage: React.FC<VotePageProps> = ({
     }
   };
 
-  const replicas = results.replicas?.length ? results.replicas : SAMPLE_VOTE_RESULTS.replicas;
+  const replicas = results.replicas ?? [];
   const reachableCount = replicas.filter((r) => r.reachable).length;
   const quorumNeeded = results.storage_config?.w ?? 2;
-  const consensusReached = reachableCount >= quorumNeeded && !results.partition?.active;
+  const consensusReached = replicas.length > 0 && reachableCount >= quorumNeeded && !results.partition?.active;
   const zeroLossProven = integrity.lost === 0 && integrity.pending === 0;
   const voteUrl = lanInfo.vote_url;
 
@@ -266,6 +303,13 @@ export const VotePage: React.FC<VotePageProps> = ({
         onPrimaryAction={() => void loadAll(true)}
         badgeText={isSim ? 'SIMULATED' : undefined}
       />
+
+      {loadError && !isSim && (
+        <div className="zero-loss-banner bad" role="alert" style={{ marginBottom: 14 }}>
+          <strong>⚠ Unable to load live Vote Lab data</strong>
+          <span>{loadError}</span>
+        </div>
+      )}
 
       <div className="kpi-trio">
         <ModuleStat
@@ -440,21 +484,25 @@ export const VotePage: React.FC<VotePageProps> = ({
 
         <SidePanelStack>
           <Panel title="Replica responses" subtitle="3-node quorum storage state" badge={`${reachableCount}/${replicas.length} UP`}>
-            <div className="replica-list">
-              {replicas.map((r) => (
-                <div key={r.node} className="replica-row">
-                  <div>
-                    <b style={{ fontSize: 12 }}>{r.label} ({r.node})</b>
-                    <div className="muted mono" style={{ fontSize: 10 }}>
-                      {r.zone} · {r.latency_ms.toFixed(1)} ms · {r.key_count} keys
+            {replicas.length === 0 ? (
+              <div className="empty-note">Waiting for live storage replica status...</div>
+            ) : (
+              <div className="replica-list">
+                {replicas.map((r) => (
+                  <div key={r.node} className="replica-row">
+                    <div>
+                      <b style={{ fontSize: 12 }}>{r.label} ({r.node})</b>
+                      <div className="muted mono" style={{ fontSize: 10 }}>
+                        {r.zone} · {r.latency_ms.toFixed(1)} ms · {r.key_count} keys
+                      </div>
                     </div>
+                    <Badge tone={replicaTone(r.state, r.reachable)}>
+                      {r.reachable ? 'YES' : r.state.toUpperCase()}
+                    </Badge>
                   </div>
-                  <Badge tone={replicaTone(r.state, r.reachable)}>
-                    {r.reachable ? 'YES' : r.state.toUpperCase()}
-                  </Badge>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
           </Panel>
 
           <Panel title="Experiment controls" subtitle="Drive traffic & inject quorum outage">

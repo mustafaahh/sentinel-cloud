@@ -54,6 +54,7 @@ class VoteLabManager:
         self._bots_cast = 0
         self._bots_task: Optional[asyncio.Task[Any]] = None
         self._batch_tasks: set[asyncio.Task[Any]] = set()
+        self._last_poll_data: dict[str, dict[str, Any]] = {}
 
     def _build_replicas(self, storage_ov: dict[str, Any], partition: dict[str, Any]) -> list[dict[str, Any]]:
         labels = [("storage-1", "Replica A"), ("storage-2", "Replica B"), ("storage-3", "Replica C")]
@@ -107,8 +108,18 @@ class VoteLabManager:
                 resp = await client.get(f"{gw}/poll/{poll}/results")
                 if resp.status_code == 200:
                     poll_data = resp.json()
+                    self._last_poll_data[poll] = dict(poll_data)
+                elif poll in self._last_poll_data:
+                    cached_poll = dict(self._last_poll_data[poll])
+                    cached_poll["quorum_met"] = False
+                    cached_poll["stale"] = True
+                    poll_data = cached_poll
         except Exception:
-            pass
+            if poll in self._last_poll_data:
+                cached_poll = dict(self._last_poll_data[poll])
+                cached_poll["quorum_met"] = False
+                cached_poll["stale"] = True
+                poll_data = cached_poll
         storage_ov, partition = await asyncio.gather(
             self.storage_overview_fetcher(),
             asyncio.to_thread(self.partition_getter),

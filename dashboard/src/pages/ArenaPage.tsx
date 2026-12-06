@@ -95,6 +95,31 @@ const INITIAL_TERMINAL: TerminalLine[] = [
   { id: 't4', tone: 'plain', text: '[canary] 500ms real-user probe watching p95 SLA' },
 ];
 
+const EMPTY_LIVE_ARENA_STATUS: ArenaStatusResponse = {
+  site_status: 'holding',
+  total_attempts: 0,
+  total_blocked: 0,
+  blocked_pct: 0,
+  real_user_p95_ms: 0,
+  p95_target_ms: 250,
+  availability_pct: 100,
+  active_players: 0,
+  total_players: 0,
+  fairness_limit_per_s: 50,
+  by_type: {
+    flood: { attempts: 0, blocked: 0 },
+    bruteforce: { attempts: 0, blocked: 0 },
+    oversize: { attempts: 0, blocked: 0 },
+    injection: { attempts: 0, blocked: 0 },
+  },
+};
+
+const EMPTY_LIVE_ARENA_LEADERBOARD: ArenaLeaderboardResponse = {
+  leaderboard: [],
+  total_players: 0,
+  site_status: 'holding',
+};
+
 export const ArenaPage: React.FC<ArenaPageProps> = ({
   moduleDef,
   session,
@@ -106,13 +131,20 @@ export const ArenaPage: React.FC<ArenaPageProps> = ({
   const canOp = canOperate(session);
 
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [runningScenario, setRunningScenario] = useState<string | null>(null);
-  const [status, setStatus] = useState<ArenaStatusResponse>(SAMPLE_ARENA_STATUS);
-  const [leaderboard, setLeaderboard] = useState<ArenaLeaderboardResponse>(SAMPLE_ARENA_LEADERBOARD);
+  const [status, setStatus] = useState<ArenaStatusResponse>(() =>
+    isSim ? SAMPLE_ARENA_STATUS : EMPTY_LIVE_ARENA_STATUS
+  );
+  const [leaderboard, setLeaderboard] = useState<ArenaLeaderboardResponse>(() =>
+    isSim ? SAMPLE_ARENA_LEADERBOARD : EMPTY_LIVE_ARENA_LEADERBOARD
+  );
   const [lanInfo, setLanInfo] = useState<PublicLanAddress>(SAMPLE_LAN_ADDRESS);
-  const [arenaHosted, setArenaHosted] = useState<boolean>(true);
+  const [arenaHosted, setArenaHosted] = useState<boolean>(() => isSim);
   const [logs, setLogs] = useState<TerminalLine[]>(INITIAL_TERMINAL);
 
+  const siteStatusRef = useRef<string>(status.site_status);
+  siteStatusRef.current = status.site_status;
   const prevRankRef = useRef<Map<string, number>>(new Map());
   const [rankDeltas, setRankDeltas] = useState<Record<string, { delta: number; isNew: boolean }>>({});
 
@@ -142,6 +174,7 @@ export const ArenaPage: React.FC<ArenaPageProps> = ({
   const loadAll = useCallback(
     async (showToast = false, quiet = false) => {
       if (isSim || !session.token) {
+        setLoadError(null);
         setStatus(SAMPLE_ARENA_STATUS);
         applyLeaderboardWithDeltas(SAMPLE_ARENA_LEADERBOARD);
         setLanInfo(SAMPLE_LAN_ADDRESS);
@@ -153,20 +186,23 @@ export const ArenaPage: React.FC<ArenaPageProps> = ({
         const [stData, lbData, lanData, appsData] = await Promise.all([
           fetchArenaStatus(session.token),
           fetchArenaLeaderboard(session.token, 10),
-          fetchLanAddress().catch(() => SAMPLE_LAN_ADDRESS),
-          fetchHostedApps(session.token).catch(() => []),
+          fetchLanAddress(),
+          fetchHostedApps(session.token),
         ]);
+        setLoadError(null);
         setStatus(stData);
         applyLeaderboardWithDeltas(lbData);
         setLanInfo(lanData);
-        setArenaHosted(appsData.some((a) => a.name === 'arena'));
+        setArenaHosted(Array.isArray(appsData) && appsData.some((a) => a.name === 'arena'));
         if (showToast) {
           onNotify('Arena refreshed', `${lbData.total_players} players · site ${stData.site_status}.`, 'green');
         }
       } catch (err) {
         if (err instanceof ApiError && err.isUnauthorized) return onUnauthorized();
+        const msg = err instanceof Error ? err.message : 'Failed to fetch live Attack Arena telemetry';
+        setLoadError(msg);
         if (showToast) {
-          onNotify('Arena load failed', err instanceof Error ? err.message : 'Error', 'red');
+          onNotify('Arena load failed', msg, 'red');
         }
       } finally {
         if (!quiet) setLoading(false);
@@ -188,10 +224,10 @@ export const ArenaPage: React.FC<ArenaPageProps> = ({
       applyLeaderboardWithDeltas({
         leaderboard: wsLb.leaderboard as unknown as ArenaPlayer[],
         total_players: Number(wsLb.total_players ?? wsLb.leaderboard.length),
-        site_status: String(wsLb.site_status ?? status.site_status),
+        site_status: String(wsLb.site_status ?? siteStatusRef.current),
       });
     }
-  }, [state.arenaLeaderboard, isSim, applyLeaderboardWithDeltas, status.site_status]);
+  }, [state.arenaLeaderboard, isSim, applyLeaderboardWithDeltas]);
 
   const appendLogs = (entries: Array<{ tone: TerminalLine['tone']; text: string }>) => {
     const stamped = entries.map((e, i) => ({
@@ -336,6 +372,13 @@ export const ArenaPage: React.FC<ArenaPageProps> = ({
         onPrimaryAction={() => void handleLaunchScenario('all')}
         badgeText={isSim ? 'SIMULATED' : undefined}
       />
+
+      {loadError && !isSim && (
+        <div className="zero-loss-banner bad" role="alert" style={{ marginBottom: 14 }}>
+          <strong>⚠ Unable to load live Attack Arena data</strong>
+          <span>{loadError}</span>
+        </div>
+      )}
 
       <div className="kpi-trio">
         <ModuleStat
@@ -515,7 +558,7 @@ export const ArenaPage: React.FC<ArenaPageProps> = ({
                 <ProgressBar
                   key={vec}
                   label={vec}
-                  value={st.attempts > 0 ? (st.blocked / st.attempts) * 100 : 100}
+                  value={st.attempts > 0 ? (st.blocked / st.attempts) * 100 : 0}
                   valueText={`${st.blocked}/${st.attempts}`}
                   tone="green"
                 />

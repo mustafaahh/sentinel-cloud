@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AuthSession, ModuleDef, SentinelState } from '../types/sentinel.js';
 import type { ExperimentResultFile } from '../types/p37_p38.js';
 import type { AutoscaleConfig, AutoscaleSimulateResponse, ForecastPoint } from '../types/p39.js';
@@ -29,6 +29,37 @@ export interface ScalingPageProps {
   onUnauthorized: () => void;
 }
 
+const EMPTY_LIVE_AUTOSCALE_CONFIG: AutoscaleConfig = {
+  scale_up_cpu: 75,
+  scale_down_cpu: 35,
+  up_window_s: 5,
+  down_window_s: 30,
+  cooldown_s: 20,
+  mode: 'reactive',
+  min_replicas: 3,
+  max_replicas: 8,
+  horizon_s: 15,
+  slope_window_s: 10,
+  desired_replicas: 3,
+  current_replicas: 0,
+  placement: 'spread',
+};
+
+const EMPTY_FORECAST_POINT: ForecastPoint = {
+  timestamp: 0,
+  time_iso: '',
+  rps: 0,
+  cpu: 0,
+  ema_rps: 0,
+  slope_rps: 0,
+  forecast_rps: 0,
+  predicted_cpu: 0,
+  lower_rps: 0,
+  upper_rps: 0,
+  lower_cpu: 0,
+  upper_cpu: 0,
+};
+
 export const ScalingPage: React.FC<ScalingPageProps> = ({
   moduleDef,
   session,
@@ -41,25 +72,36 @@ export const ScalingPage: React.FC<ScalingPageProps> = ({
   const isAdmin = canAdmin(session);
 
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [metricView, setMetricView] = useState<'cpu' | 'rps'>('cpu');
-  const [config, setConfig] = useState<AutoscaleConfig>(SAMPLE_AUTOSCALE_CONFIG);
-  const [forecast, setForecast] = useState<ForecastPoint[]>(SAMPLE_FORECAST_POINTS);
-  const [experiments, setExperiments] = useState<ExperimentResultFile[]>(SAMPLE_EXPERIMENTS);
+  const [config, setConfig] = useState<AutoscaleConfig>(() =>
+    isSim ? SAMPLE_AUTOSCALE_CONFIG : EMPTY_LIVE_AUTOSCALE_CONFIG
+  );
+  const [forecast, setForecast] = useState<ForecastPoint[]>(() =>
+    isSim ? SAMPLE_FORECAST_POINTS : []
+  );
+  const [experiments, setExperiments] = useState<ExperimentResultFile[]>(() =>
+    isSim ? SAMPLE_EXPERIMENTS : []
+  );
 
   const [addVcpu, setAddVcpu] = useState(16);
   const [addMemGb, setAddMemGb] = useState(64);
   const [costTol, setCostTol] = useState(15);
   const [simResult, setSimResult] = useState<AutoscaleSimulateResponse>(() =>
-    buildSimulatedCapacity(16, 64, 15, 78)
+    buildSimulatedCapacity(16, 64, 15, isSim ? 78 : 0)
   );
+  const simSyncedRef = useRef(false);
 
   const loadAll = useCallback(
     async (showToast = false, quiet = false) => {
       if (isSim || !session.token) {
+        setLoadError(null);
         setConfig(SAMPLE_AUTOSCALE_CONFIG);
         setForecast(SAMPLE_FORECAST_POINTS);
         setExperiments(SAMPLE_EXPERIMENTS);
+        setSimResult(buildSimulatedCapacity(16, 64, 15, 78));
+        simSyncedRef.current = false;
         return;
       }
       if (!quiet) setLoading(true);
@@ -67,24 +109,48 @@ export const ScalingPage: React.FC<ScalingPageProps> = ({
         const [cfgRes, fcRes, expRes] = await Promise.all([
           fetchAutoscaleConfig(session.token),
           fetchAutoscaleForecast(session.token),
-          fetchExperimentResults(session.token).catch(() => ({ files: SAMPLE_EXPERIMENTS, count: 1 })),
+          fetchExperimentResults(session.token),
         ]);
+        const nextForecast = Array.isArray(fcRes) ? fcRes : [];
+        const nextFiles = expRes.files ?? [];
+        setLoadError(null);
         setConfig(cfgRes);
-        setForecast(fcRes.length ? fcRes : SAMPLE_FORECAST_POINTS);
-        setExperiments(expRes.files?.length ? expRes.files : SAMPLE_EXPERIMENTS);
+        setForecast(nextForecast);
+        setExperiments(nextFiles);
+        if (!simSyncedRef.current) {
+          simSyncedRef.current = true;
+          if (canOp) {
+            try {
+              const liveSim = await simulateAutoscaleCapacity(session.token, {
+                additional_vcpu: 16,
+                additional_memory_gb: 64,
+                cost_tolerance_pct: 15,
+              });
+              setSimResult(liveSim);
+            } catch {
+              const latestPt = nextForecast[nextForecast.length - 1];
+              setSimResult(buildSimulatedCapacity(16, 64, 15, Math.max(latestPt?.predicted_cpu ?? 0, 42)));
+            }
+          } else {
+            const latestPt = nextForecast[nextForecast.length - 1];
+            setSimResult(buildSimulatedCapacity(16, 64, 15, Math.max(latestPt?.predicted_cpu ?? 0, 42)));
+          }
+        }
         if (showToast) {
-          onNotify('Scaling center refreshed', `Mode ${cfgRes.mode.toUpperCase()} · ${fcRes.length} forecast samples.`, 'green');
+          onNotify('Scaling center refreshed', `Mode ${cfgRes.mode.toUpperCase()} · ${nextForecast.length} forecast samples.`, 'green');
         }
       } catch (err) {
         if (err instanceof ApiError && err.isUnauthorized) return onUnauthorized();
+        const msg = err instanceof Error ? err.message : 'Failed to fetch live autoscaling telemetry';
+        setLoadError(msg);
         if (showToast) {
-          onNotify('Scaling load failed', err instanceof Error ? err.message : 'Error', 'red');
+          onNotify('Scaling load failed', msg, 'red');
         }
       } finally {
         if (!quiet) setLoading(false);
       }
     },
-    [isSim, session.token, onNotify, onUnauthorized]
+    [isSim, session.token, canOp, onNotify, onUnauthorized]
   );
 
   useEffect(() => {
@@ -156,7 +222,7 @@ export const ScalingPage: React.FC<ScalingPageProps> = ({
     }
   };
 
-  const latest = forecast[forecast.length - 1] ?? SAMPLE_FORECAST_POINTS[SAMPLE_FORECAST_POINTS.length - 1];
+  const latest = forecast[forecast.length - 1] ?? (isSim ? SAMPLE_FORECAST_POINTS[SAMPLE_FORECAST_POINTS.length - 1] : EMPTY_FORECAST_POINT);
   const compareFile = useMemo(
     () => experiments.find((f) => f.name.includes('scaling')) ?? experiments[0] ?? null,
     [experiments]
@@ -166,9 +232,9 @@ export const ScalingPage: React.FC<ScalingPageProps> = ({
     const rows = compareFile?.rows ?? [];
     const reactive = rows.filter((r) => String(r.mode) === 'reactive').map((r) => Number(r.p95_ms || 0));
     const predictive = rows.filter((r) => String(r.mode) === 'predictive').map((r) => Number(r.p95_ms || 0));
-    const peakReact = reactive.length ? Math.max(...reactive) : Number(compareFile?.summary?.reactive?.peak_p95_ms ?? 10309.93);
-    const peakPred = predictive.length ? Math.max(...predictive) : Number(compareFile?.summary?.predictive?.peak_p95_ms ?? 5402.95);
-    const improvement = peakReact > 0 ? Math.round(((peakReact - peakPred) / peakReact) * 1000) / 10 : 47.6;
+    const peakReact = reactive.length ? Math.max(...reactive) : Number(compareFile?.summary?.reactive?.peak_p95_ms ?? 0);
+    const peakPred = predictive.length ? Math.max(...predictive) : Number(compareFile?.summary?.predictive?.peak_p95_ms ?? 0);
+    const improvement = peakReact > 0 ? Math.round(((peakReact - peakPred) / peakReact) * 1000) / 10 : 0;
     return { reactive, predictive, peakReact, peakPred, improvement };
   }, [compareFile]);
 
@@ -197,6 +263,13 @@ export const ScalingPage: React.FC<ScalingPageProps> = ({
         onPrimaryAction={() => void handleRunRamp()}
         badgeText={isSim ? 'SIMULATED' : undefined}
       />
+
+      {loadError && !isSim && (
+        <div className="zero-loss-banner bad" role="alert" style={{ marginBottom: 14 }}>
+          <strong>⚠ Unable to load live autoscaling telemetry</strong>
+          <span>{loadError}</span>
+        </div>
+      )}
 
       <div className="grid kpi-grid">
         <ModuleStat
@@ -285,37 +358,43 @@ export const ScalingPage: React.FC<ScalingPageProps> = ({
           <Panel
             title="Reactive vs Predictive benchmark (scaling_compare.csv)"
             subtitle="Experiment output from tools/compare_scaling.py under 20 -> 400 RPS ramp"
-            headerRight={<Badge tone="ok">{compareSeries.improvement}% LOWER PEAK P95</Badge>}
+            headerRight={compareFile ? <Badge tone="ok">{compareSeries.improvement}% LOWER PEAK P95</Badge> : undefined}
           >
-            <div className="compare-metrics-row">
-              <div className="compare-stat">
-                <span>Reactive peak p95</span>
-                <strong className="mono bad">{compareSeries.peakReact.toFixed(1)} ms</strong>
-              </div>
-              <div className="compare-stat">
-                <span>Predictive peak p95</span>
-                <strong className="mono ok">{compareSeries.peakPred.toFixed(1)} ms</strong>
-              </div>
-              <div className="compare-stat">
-                <span>Latency reduction</span>
-                <strong className="mono info">{compareSeries.improvement.toFixed(1)}%</strong>
-              </div>
-            </div>
-
-            {compareSeries.reactive.length >= 2 && (
-              <div style={{ marginTop: 12 }}>
-                <svg className="svg-chart" viewBox="0 0 520 150" style={{ height: 155 }} role="img" aria-label="Reactive vs Predictive p95 comparison">
-                  {[0, 1, 2, 3].map((i) => (
-                    <line key={i} x1={10} y1={14 + i * 41} x2={510} y2={14 + i * 41} stroke="var(--line)" strokeWidth={1} />
-                  ))}
-                  <path d={compPath(compareSeries.reactive)} fill="none" stroke="var(--red)" strokeWidth={2} />
-                  <path d={compPath(compareSeries.predictive)} fill="none" stroke="var(--green)" strokeWidth={2.2} />
-                </svg>
-                <div className="forecast-legend">
-                  <span><i style={{ background: 'var(--red)' }} /> Reactive p95 (ms)</span>
-                  <span><i style={{ background: 'var(--green)' }} /> Predictive p95 (ms)</span>
+            {!compareFile ? (
+              <div className="empty-note">No benchmark CSV files found in experiments/results/. Run tools/compare_scaling.py to generate scaling_compare.csv.</div>
+            ) : (
+              <>
+                <div className="compare-metrics-row">
+                  <div className="compare-stat">
+                    <span>Reactive peak p95</span>
+                    <strong className="mono bad">{compareSeries.peakReact.toFixed(1)} ms</strong>
+                  </div>
+                  <div className="compare-stat">
+                    <span>Predictive peak p95</span>
+                    <strong className="mono ok">{compareSeries.peakPred.toFixed(1)} ms</strong>
+                  </div>
+                  <div className="compare-stat">
+                    <span>Latency reduction</span>
+                    <strong className="mono info">{compareSeries.improvement.toFixed(1)}%</strong>
+                  </div>
                 </div>
-              </div>
+
+                {compareSeries.reactive.length >= 2 && (
+                  <div style={{ marginTop: 12 }}>
+                    <svg className="svg-chart" viewBox="0 0 520 150" style={{ height: 155 }} role="img" aria-label="Reactive vs Predictive p95 comparison">
+                      {[0, 1, 2, 3].map((i) => (
+                        <line key={i} x1={10} y1={14 + i * 41} x2={510} y2={14 + i * 41} stroke="var(--line)" strokeWidth={1} />
+                      ))}
+                      <path d={compPath(compareSeries.reactive)} fill="none" stroke="var(--red)" strokeWidth={2} />
+                      <path d={compPath(compareSeries.predictive)} fill="none" stroke="var(--green)" strokeWidth={2.2} />
+                    </svg>
+                    <div className="forecast-legend">
+                      <span><i style={{ background: 'var(--red)' }} /> Reactive p95 (ms)</span>
+                      <span><i style={{ background: 'var(--green)' }} /> Predictive p95 (ms)</span>
+                    </div>
+                  </div>
+                )}
+              </>
             )}
           </Panel>
         </div>

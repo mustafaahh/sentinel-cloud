@@ -74,8 +74,6 @@ def get_public_lan_address(
             non_docker = [c for c in candidates if not _is_docker_bridge_ip(c)]
             if non_docker:
                 resolved_ip, source = non_docker[0], "socket"
-            elif candidates:
-                resolved_ip, source = candidates[0], "socket_bridge"
 
     port = int(os.getenv("GATEWAY_PUBLIC_PORT", str(gateway_port)) or gateway_port)
     dash_port = int(os.getenv("DASHBOARD_PUBLIC_PORT", "3000") or 3000)
