@@ -9,6 +9,11 @@ import { EmptyState, PageHero } from '../components/ui/index.js';
 import { ControlCenterPage } from './ControlCenterPage.js';
 import { StorageLabPage } from './StorageLabPage.js';
 import { FileSystemPage } from './FileSystemPage.js';
+import { BatchJobsPage } from './BatchJobsPage.js';
+import { SchedulerLabPage } from './SchedulerLabPage.js';
+import { TenantsSlaPage } from './TenantsSlaPage.js';
+import { SecurityCenterPage } from './SecurityCenterPage.js';
+import { InsightsPage } from './InsightsPage.js';
 
 export interface ModulePageProps {
   moduleDef: ModuleDef;
@@ -22,6 +27,7 @@ export interface ModulePageProps {
   onOpenAi: () => void;
   onNotify: (title: string, message: string, tone?: 'violet' | 'green' | 'amber' | 'red') => void;
   onUnauthorized: () => void;
+  onUpdateSession?: (next: AuthSession) => void;
 }
 
 const MUTATING_PRIMARY_MODULES = new Set(['jobs', 'scheduler', 'deploy']);
@@ -38,6 +44,7 @@ export const ModulePage: React.FC<ModulePageProps> = ({
   onOpenAi,
   onNotify,
   onUnauthorized,
+  onUpdateSession,
 }) => {
   if (moduleDef.id === 'control') {
     return (
@@ -70,6 +77,67 @@ export const ModulePage: React.FC<ModulePageProps> = ({
   if (moduleDef.id === 'filesystem') {
     return (
       <FileSystemPage
+        moduleDef={moduleDef}
+        session={session}
+        state={state}
+        onNotify={onNotify}
+        onUnauthorized={onUnauthorized}
+      />
+    );
+  }
+
+  if (moduleDef.id === 'jobs') {
+    return (
+      <BatchJobsPage
+        moduleDef={moduleDef}
+        session={session}
+        state={state}
+        onNotify={onNotify}
+        onUnauthorized={onUnauthorized}
+      />
+    );
+  }
+
+  if (moduleDef.id === 'scheduler') {
+    return (
+      <SchedulerLabPage
+        moduleDef={moduleDef}
+        session={session}
+        state={state}
+        onNotify={onNotify}
+        onUnauthorized={onUnauthorized}
+      />
+    );
+  }
+
+  if (moduleDef.id === 'tenants') {
+    return (
+      <TenantsSlaPage
+        moduleDef={moduleDef}
+        session={session}
+        state={state}
+        onNotify={onNotify}
+        onUnauthorized={onUnauthorized}
+      />
+    );
+  }
+
+  if (moduleDef.id === 'security') {
+    return (
+      <SecurityCenterPage
+        moduleDef={moduleDef}
+        session={session}
+        state={state}
+        onNotify={onNotify}
+        onUnauthorized={onUnauthorized}
+        onUpdateSession={onUpdateSession}
+      />
+    );
+  }
+
+  if (moduleDef.id === 'insights') {
+    return (
+      <InsightsPage
         moduleDef={moduleDef}
         session={session}
         state={state}

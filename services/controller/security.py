@@ -24,6 +24,8 @@ class LoginLockoutManager:
         self._time_fn = time_fn
         self._failures: dict[tuple[str, str], int] = {}
         self._lockouts: dict[tuple[str, str], dict[str, Any]] = {}
+        self._total_failed_logins: int = 0
+        self._recent_failures: deque[dict[str, Any]] = deque(maxlen=50)
         self._lock = threading.Lock()
 
     def _prune_locked(self, key: tuple[str, str], now: float) -> None:
@@ -43,11 +45,21 @@ class LoginLockoutManager:
             remaining = max(0.0, float(entry["locked_until"]) - now)
             return True, round(remaining, 2)
 
-    def record_failure(self, username: str, ip: str) -> tuple[bool, int, float]:
+    def record_failure(
+        self, username: str, ip: str, *, enforce_lockout: bool = True
+    ) -> tuple[bool, int, float]:
         """Record a failed login; return (locked_now, attempts, remaining_seconds)."""
         key = (username, ip)
         with self._lock:
             now = self._time_fn()
+            self._total_failed_logins += 1
+            self._recent_failures.append({
+                "username": username,
+                "ip": ip,
+                "ts": now,
+            })
+            if not enforce_lockout:
+                return False, 0, 0.0
             self._prune_locked(key, now)
             entry = self._lockouts.get(key)
             if entry is not None:
@@ -68,6 +80,17 @@ class LoginLockoutManager:
 
             self._failures[key] = attempts
             return False, attempts, 0.0
+
+    def get_failed_login_stats(self) -> dict[str, Any]:
+        """Return total failed login counter and recent failure count."""
+        with self._lock:
+            now = self._time_fn()
+            recent_1h = sum(1 for f in self._recent_failures if (now - float(f["ts"])) <= 3600.0)
+            return {
+                "total_failed_logins": self._total_failed_logins,
+                "failed_logins_1h": recent_1h,
+                "pending_failure_buckets": len(self._failures),
+            }
 
     def record_success(self, username: str, ip: str) -> None:
         """Clear failed login tracking after successful authentication."""

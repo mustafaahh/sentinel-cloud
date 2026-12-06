@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
 from pathlib import Path
 import re
 import sys
 import threading
 import time
 from typing import Any, Callable, Optional
+
+import httpx
 
 _common = str(Path(__file__).resolve().parent.parent.parent / "common")
 if _common not in sys.path:
@@ -19,6 +23,7 @@ from sentinel_common.config import (  # noqa: E402
     get_tenants_config,
 )
 from sentinel_common.ratelimit import TokenBucket  # noqa: E402, F401
+from sentinel_common.service_auth import get_service_auth_headers  # noqa: E402
 
 KEY_PATTERN = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
 MAX_VALUE_BYTES = 4096
@@ -51,6 +56,17 @@ class TenantRateLimiter:
     def get_rate(self, tenant: str) -> float:
         return float(self._rates.get(tenant, 10.0))
 
+    def update_rates(self, rates: dict[str, Any]) -> None:
+        with self._lock:
+            for k, v in rates.items():
+                try:
+                    rate = max(0.1, float(v))
+                except (TypeError, ValueError):
+                    continue
+                if self._rates.get(str(k)) != rate:
+                    self._rates[str(k)] = rate
+                    self._buckets.pop(str(k), None)
+
     def allow(self, tenant: str) -> bool:
         with self._lock:
             bucket = self._buckets.get(tenant)
@@ -58,6 +74,46 @@ class TenantRateLimiter:
                 bucket = TokenBucket(rate_per_s=self.get_rate(tenant), clock=self._clock)
                 self._buckets[tenant] = bucket
         return bucket.allow()
+
+
+_runtime_security: dict[str, Any] = {
+    "rate_limiting_enabled": True,
+    "input_validation_enabled": True,
+    "isolated_tenants": set(),
+}
+
+
+def get_runtime_security_state() -> dict[str, Any]:
+    return dict(_runtime_security)
+
+
+async def poll_security_config_loop(limiter: TenantRateLimiter) -> None:
+    """Poll controller for runtime security defence switches and rate limits every 2s."""
+    controller = os.environ.get("CONTROLLER_URL", "http://controller:9000").rstrip("/")
+    url = f"{controller}/api/config/security"
+    async with httpx.AsyncClient(timeout=2.0) as client:
+        while True:
+            try:
+                resp = await client.get(
+                    url,
+                    headers=get_service_auth_headers(os.environ.get("NODE_NAME", "api")),
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if isinstance(data, dict):
+                        if "rate_limiting_enabled" in data:
+                            _runtime_security["rate_limiting_enabled"] = bool(data["rate_limiting_enabled"])
+                        if "input_validation_enabled" in data:
+                            _runtime_security["input_validation_enabled"] = bool(data["input_validation_enabled"])
+                        if isinstance(data.get("isolated_tenants"), list):
+                            _runtime_security["isolated_tenants"] = {
+                                str(t).strip().lower() for t in data["isolated_tenants"]
+                            }
+                        if isinstance(data.get("rate_limit_per_s"), dict):
+                            limiter.update_rates(data["rate_limit_per_s"])
+            except Exception:
+                pass
+            await asyncio.sleep(2.0)
 
 
 class TenantAuthManager:

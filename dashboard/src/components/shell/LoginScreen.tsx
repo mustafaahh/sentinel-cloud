@@ -139,6 +139,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         <div className="login-hint">
           Role permissions: <b>viewer</b> (read-only), <b>operator</b> (chaos &amp; recovery actions),{' '}
           <b>admin</b> (full config &amp; audit).
+          <div style={{ marginTop: 8 }}>
+            <a href="/status" style={{ color: 'var(--lav)', textDecoration: 'none' }}>
+              View Public Status Page (/status) →
+            </a>
+          </div>
         </div>
       </section>
     </div>

@@ -13,7 +13,7 @@ from .faults import (
     requeue_or_fail_task,
     sweep_tracker_state,
 )
-from .job_ops import apply_part_confirmation, apply_task_completion, create_job_records
+from .job_ops import apply_part_confirmation, apply_task_completion, cancel_job_records, create_job_records
 from .models import JobNotFoundError, TaskNotFoundError, iso_ts
 from .serializers import build_timeline, serialize_job, serialize_task, serialize_workers
 from .speculation import promote_remaining_attempt
@@ -295,3 +295,11 @@ class BatchTracker:
         with self._lock:
             self._sweep_locked(self._time_fn())
             return serialize_workers(self._workers)
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise JobNotFoundError(f"Job '{job_id}' not found")
+            cancel_job_records(job, self._tasks, self._worker_cancel_queue, self._time_fn(), self._emit)
+            return self._serialize_job_locked(job, include_tasks=True)

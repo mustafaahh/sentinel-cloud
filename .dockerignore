@@ -7,4 +7,5 @@
 .pytest_cache
 data
 design
-experiments
+experiments/*
+!experiments/results

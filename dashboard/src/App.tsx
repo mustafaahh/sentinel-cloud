@@ -43,11 +43,19 @@ import {
 } from './components/shell/index.js';
 import type { QuickActionItem } from './components/shell/index.js';
 import { ModulePage } from './pages/ModulePage.js';
+import { PublicStatusPage } from './pages/PublicStatusPage.js';
+
+function isStatusRoute(): boolean {
+  const path = window.location.pathname.replace(/\/+$/, '').toLowerCase();
+  const hash = window.location.hash.replace(/^#\/?/, '').trim().toLowerCase();
+  return path === '/status' || hash === 'status';
+}
 
 export const App: React.FC = () => {
   const [theme, setTheme] = useState<ThemeMode>(() => loadTheme());
   const [session, setSession] = useState<AuthSession | null>(() => loadAuthSession());
   const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [publicStatusRoute, setPublicStatusRoute] = useState<boolean>(() => isStatusRoute());
   const [activeRoute, setActiveRoute] = useState<ModuleId>(() => parseHashRoute(window.location.hash));
   const [state, dispatch] = useReducer(sentinelReducer, INITIAL_SENTINEL_STATE);
 
@@ -84,14 +92,19 @@ export const App: React.FC = () => {
   }, [theme]);
 
   useEffect(() => {
-    if (!window.location.hash) {
+    if (!isStatusRoute() && !window.location.hash) {
       window.location.hash = toHashRoute('control');
     }
-    const onHash = () => {
+    const onNavChange = () => {
+      setPublicStatusRoute(isStatusRoute());
       setActiveRoute(parseHashRoute(window.location.hash));
     };
-    window.addEventListener('hashchange', onHash);
-    return () => window.removeEventListener('hashchange', onHash);
+    window.addEventListener('hashchange', onNavChange);
+    window.addEventListener('popstate', onNavChange);
+    return () => {
+      window.removeEventListener('hashchange', onNavChange);
+      window.removeEventListener('popstate', onNavChange);
+    };
   }, []);
 
   const handleUnauthorized = useCallback(() => {
@@ -270,6 +283,25 @@ export const App: React.FC = () => {
     [session, state.connectionMode, addToast, hydrateLive, handleUnauthorized]
   );
 
+  if (publicStatusRoute) {
+    return (
+      <PublicStatusPage
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        isAuthenticated={Boolean(session)}
+        onGoToSignIn={() => {
+          if (window.location.pathname.replace(/\/+$/, '').toLowerCase() === '/status') {
+            window.history.pushState({}, '', '/#/control');
+          } else {
+            window.location.hash = toHashRoute('control');
+          }
+          setPublicStatusRoute(false);
+          setActiveRoute('control');
+        }}
+      />
+    );
+  }
+
   if (!session) {
     return (
       <LoginScreen
@@ -363,6 +395,10 @@ export const App: React.FC = () => {
             onOpenAi={() => setAiOpen(true)}
             onNotify={addToast}
             onUnauthorized={handleUnauthorized}
+            onUpdateSession={(next) => {
+              saveAuthSession(next);
+              setSession(next);
+            }}
           />
         </section>
       </main>

@@ -124,6 +124,15 @@ Controller (port 9000):
 - POST /internal/arena/attempt body: {player_id?, attack_type, blocked} -> internal attempt counter enforcing 50/s per-player fairness limit (operator)
 - GET /api/overview -> managed nodes by role, availability, workloads (apps + batch jobs), open incidents, four health bars (compute CPU, storage use, network latency, gateway load), and zone status (viewer)
 - GET /api/assistant/explain?topic=status|changes|next|recovery -> rule-based explanation with provenance (event ids and metric names) and recovery approval card targeting POST /api/chaos/recover_all (viewer)
+- GET /api/jobs, POST /api/jobs, GET /api/jobs/{id}, GET /api/jobs/{id}/timeline, GET /api/jobs/{id}/result, POST /api/jobs/{id}/cancel, POST /api/jobs/{id}/retry, GET /api/workers -> proxy Batch Master jobs, timeline, result, cancel/retry, and workers (GET viewer; POST operator)
+- GET /api/schedule/jobs, POST /api/schedule/jobs, DELETE /api/schedule/jobs/{id} -> recurring weekly scheduled jobs (GET viewer; POST/DELETE operator)
+- GET /api/tenants -> configured tenant tiers with live rate limits, blocked request telemetry, and SLA status (viewer)
+- GET /api/security/posture -> failed logins, lockouts, blocked requests by type, active admin sessions, defences on/off, and last 20 findings (viewer)
+- GET /api/config/security, POST /api/config/security, POST /api/security/playbooks/{action}, POST /api/security/simulate-attack -> runtime security defence switches, admin response playbooks (lockdown_rate_limits, rotate_tokens, isolate_tenant), and controlled attack simulator (GET viewer; simulate operator; config/playbooks admin)
+- GET /api/anomalies, POST /api/anomalies/{id}/ack, POST /api/anomalies/{id}/dismiss -> z-score anomaly detection and operator acknowledgement/dismissal (GET viewer; POST operator)
+- GET /api/replay?from=&to= -> historical metrics persisted every 2s to /data/metrics.jsonl, events, and incident windows for replay (viewer)
+- GET /api/experiments/results -> CSV experiment outputs from experiments/results/ (viewer)
+- GET /api/public/status -> sanitized public cluster status, components, zones, active incidents, and sparkline (public, no login)
 - Control-plane roles (JWT via Authorization: Bearer or WebSocket /ws?token=):
   - public: GET /health, POST /api/auth/login, public status endpoint
   - viewer: every GET endpoint (except /api/audit) and WebSocket /ws
@@ -165,6 +174,7 @@ Batch Master (port 7300):
 - GET /jobs/{id} -> job state, locality metrics, and tasks (state, worker, start, end, locality, outputs)
 - GET /jobs/{id}/timeline -> job map, shuffle, and reduce phase Gantt timeline
 - GET /jobs/{id}/result -> merged top 50 rows and total_keys across FS result parts
+- POST /jobs/{id}/cancel, POST /jobs/{id}/retry -> cancel an active job or retry a job with the same parameters
 - GET /tasks/next?worker=NAME -> assigns next pending map task preferring worker's zone (locality_hit)
 - GET /tasks/{id}/status -> whether task attempt is currently active
 - POST /tasks/{id}/done body: {outputs} -> marks task completed and stores partition output metadata

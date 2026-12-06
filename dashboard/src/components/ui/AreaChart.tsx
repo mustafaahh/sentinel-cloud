@@ -1,8 +1,11 @@
-import React, { useId } from 'react';
+import React, { useId, useState } from 'react';
 
 export interface AreaChartProps {
   values: number[];
   labels?: string[];
+  pointLabels?: string[];
+  unit?: string;
+  interactive?: boolean;
   height?: number;
   stroke?: string;
   ariaLabel?: string;
@@ -11,11 +14,15 @@ export interface AreaChartProps {
 export const AreaChart: React.FC<AreaChartProps> = ({
   values,
   labels,
+  pointLabels,
+  unit = '',
+  interactive = false,
   height = 145,
   stroke = '#a987ff',
   ariaLabel = 'Area chart',
 }) => {
   const gradId = useId();
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const W = 520;
   const H = height;
   const pad = 10;
@@ -33,15 +40,40 @@ export const AreaChart: React.FC<AreaChartProps> = ({
   const lineD = pts.map(([x, y], i) => `${i === 0 ? 'M' : 'L'} ${x} ${y}`).join(' ');
   const areaD = `${lineD} L ${pts[pts.length - 1][0]} ${H - pad} L ${pts[0][0]} ${H - pad} Z`;
   const last = pts[pts.length - 1];
+  const activeIdx = interactive && hoverIdx !== null && pts[hoverIdx] ? hoverIdx : null;
+  const activePt = activeIdx !== null ? pts[activeIdx] : null;
+  const activeVal = activeIdx !== null ? safeVals[activeIdx] : null;
+  const activeLbl =
+    activeIdx !== null
+      ? (pointLabels?.[activeIdx] ?? labels?.[activeIdx] ?? `#${activeIdx + 1}`)
+      : null;
+
+  const handleMove = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (!interactive || !pts.length) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (!rect.width) return;
+    const relX = ((e.clientX - rect.left) / rect.width) * W;
+    const ratio = Math.max(0, Math.min(1, (relX - pad) / Math.max(1, W - 2 * pad)));
+    const idx = Math.round(ratio * (pts.length - 1));
+    setHoverIdx(idx);
+  };
 
   return (
-    <div>
+    <div style={{ position: 'relative' }}>
+      {activeVal !== null && activePt && (
+        <div className="chart-tooltip">
+          <span className="mono">{activeVal.toFixed(2)}{unit ? ` ${unit}` : ''}</span>
+          <small className="muted">{activeLbl}</small>
+        </div>
+      )}
       <svg
         className="svg-chart"
         viewBox={`0 0 ${W} ${H}`}
-        style={{ height }}
+        style={{ height, cursor: interactive ? 'crosshair' : undefined }}
         role="img"
         aria-label={ariaLabel}
+        onMouseMove={handleMove}
+        onMouseLeave={() => interactive && setHoverIdx(null)}
       >
         <defs>
           <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
@@ -65,7 +97,22 @@ export const AreaChart: React.FC<AreaChartProps> = ({
         })}
         <path d={areaD} fill={`url(#${gradId})`} />
         <path d={lineD} fill="none" stroke={stroke} strokeWidth={2} strokeLinejoin="round" />
-        <circle cx={last[0]} cy={last[1]} r={3.2} fill="#c9b2ff" />
+        {activePt ? (
+          <>
+            <line
+              x1={activePt[0]}
+              y1={pad}
+              x2={activePt[0]}
+              y2={H - pad}
+              stroke="var(--violet)"
+              strokeDasharray="3 3"
+              strokeWidth={1.2}
+            />
+            <circle cx={activePt[0]} cy={activePt[1]} r={4.2} fill="#c9b2ff" stroke={stroke} strokeWidth={1.5} />
+          </>
+        ) : (
+          <circle cx={last[0]} cy={last[1]} r={3.2} fill="#c9b2ff" />
+        )}
       </svg>
       {labels && labels.length > 0 && (
         <div className="chart-labels">

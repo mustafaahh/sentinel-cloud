@@ -39,7 +39,9 @@ from cache import CacheClient, poll_cache_config_loop  # noqa: E402
 from security import (  # noqa: E402
     TenantAuthManager,
     TenantRateLimiter,
+    get_runtime_security_state,
     parse_kv_put_payload,
+    poll_security_config_loop,
     scope_key,
     validate_kv_key,
 )
@@ -189,11 +191,13 @@ async def lifespan(app: FastAPI):
     poller_task = asyncio.create_task(poll_config_loop())
     cache_poller_task = asyncio.create_task(poll_cache_config_loop())
     partition_task = asyncio.create_task(poll_partition_loop())
+    sec_poller_task = asyncio.create_task(poll_security_config_loop(tenant_limiter))
     yield
     set_cpu_burn(False)
     poller_task.cancel()
     cache_poller_task.cancel()
     partition_task.cancel()
+    sec_poller_task.cancel()
     for t in list(_bg_checker_tasks):
         t.cancel()
     _bg_checker_tasks.clear()
@@ -440,7 +444,21 @@ async def _authorize_kv_request(request: Request, key: str) -> tuple[Optional[st
             },
         )
 
-    if not tenant_limiter.allow(tenant):
+    rt_sec = get_runtime_security_state()
+    if tenant in rt_sec.get("isolated_tenants", set()):
+        await _report_attack_blocked(
+            "cross_tenant",
+            f"Tenant '{tenant}' is currently isolated by security policy",
+            tenant=tenant,
+            path=request.url.path,
+            client_ip=ip,
+        )
+        return None, JSONResponse(
+            status_code=403,
+            content={"error": "tenant_isolated", "detail": f"Tenant '{tenant}' is isolated"},
+        )
+
+    if rt_sec.get("rate_limiting_enabled", True) and not tenant_limiter.allow(tenant):
         await _report_attack_blocked(
             "flood",
             f"Per-tenant rate limit exceeded for '{tenant}'",
@@ -456,23 +474,24 @@ async def _authorize_kv_request(request: Request, key: str) -> tuple[Optional[st
             },
         )
 
-    ok_key, key_detail, attack_type = validate_kv_key(
-        key,
-        caller_tenant=tenant,
-        known_tenants=tenant_auth.known_tenants,
-    )
-    if not ok_key:
-        await _report_attack_blocked(
-            attack_type,
-            key_detail,
-            tenant=tenant,
-            path=request.url.path,
-            client_ip=ip,
+    if rt_sec.get("input_validation_enabled", True):
+        ok_key, key_detail, attack_type = validate_kv_key(
+            key,
+            caller_tenant=tenant,
+            known_tenants=tenant_auth.known_tenants,
         )
-        return None, JSONResponse(
-            status_code=403 if attack_type == "cross_tenant" else 400,
-            content={"error": attack_type, "detail": key_detail},
-        )
+        if not ok_key:
+            await _report_attack_blocked(
+                attack_type,
+                key_detail,
+                tenant=tenant,
+                path=request.url.path,
+                client_ip=ip,
+            )
+            return None, JSONResponse(
+                status_code=403 if attack_type == "cross_tenant" else 400,
+                content={"error": attack_type, "detail": key_detail},
+            )
 
     return tenant, None
 

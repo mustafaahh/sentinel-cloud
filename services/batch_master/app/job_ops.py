@@ -197,3 +197,36 @@ def apply_part_confirmation(
             )
     if job["state"] != "failed":
         job["state"] = "reducing"
+
+
+def cancel_job_records(
+    job: dict[str, Any],
+    tasks: dict[str, dict[str, Any]],
+    cancel_queue: dict[str, list[str]],
+    now: float,
+    emit: EmitFn,
+) -> dict[str, Any]:
+    """Cancel any non-completed job and enqueue active attempts for worker cancellation."""
+    if job["state"] in ("completed", "failed", "cancelled"):
+        return job
+    for tid in list(job.get("task_ids", [])) + list(job.get("reduce_task_ids", [])):
+        t = tasks.get(tid)
+        if t is None or t["state"] == "completed":
+            continue
+        for oid, oatt in list(t.get("active_attempts", {}).items()):
+            cancel_queue.setdefault(oatt["worker"], []).append(oid)
+        t.get("active_attempts", {}).clear()
+        if t["state"] in ("pending", "running"):
+            t["state"] = "failed"
+            t["end_ts"] = now
+            t["error"] = "cancelled by operator"
+    job["state"] = "cancelled"
+    job["finished_at"] = now
+    emit(
+        "job_cancelled",
+        f"Cancelled {job['type']} job {job['job_id']}",
+        "warning",
+        None,
+        {"job_id": job["job_id"], "job_type": job["type"]},
+    )
+    return job

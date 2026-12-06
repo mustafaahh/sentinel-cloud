@@ -163,6 +163,37 @@ def create_app(
         except JobNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @application.post("/jobs/{job_id}/cancel")
+    async def cancel_job_endpoint(job_id: str) -> dict[str, Any]:
+        tr = _get_tracker()
+        try:
+            res = tr.cancel_job(job_id)
+            _schedule_events(application, tr)
+            return res
+        except JobNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @application.post("/jobs/{job_id}/retry")
+    async def retry_job_endpoint(job_id: str) -> dict[str, Any]:
+        tr = _get_tracker()
+        try:
+            prev = tr.get_job(job_id)
+        except JobNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        client, own = _get_fs_client()
+        try:
+            file_meta, server_zones = await fetch_fs_input(client, resolved_fs, prev["input"], logger)
+            job = tr.create_job(prev["type"], prev["input"], int(prev["reducers"]), file_meta, server_zones)
+            _schedule_events(application, tr)
+            return job
+        except InputFileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"FS Master error: {exc}") from exc
+        finally:
+            if own:
+                await client.aclose()
+
     @application.get("/jobs/{job_id}/result")
     async def get_job_result(job_id: str) -> dict[str, Any]:
         tr = _get_tracker()

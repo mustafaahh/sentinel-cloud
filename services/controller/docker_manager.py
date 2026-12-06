@@ -475,8 +475,8 @@ def start_api(
         try:
             dnet = client.networks.get(resolved_data_net)
             dnet.connect(name)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to connect %s to data network %s: %s", name, resolved_data_net, exc)
 
     return {
         "name": name,

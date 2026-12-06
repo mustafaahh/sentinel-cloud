@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 from typing import Any, Callable, Optional
 
@@ -80,6 +81,67 @@ ROLE_LEVELS: dict[str, int] = {
 }
 
 _warned_secrets: set[str] = set()
+_session_lock = threading.Lock()
+_active_sessions: dict[str, dict[str, Any]] = {}
+_token_min_iat: int = 0
+_token_generation: int = 1
+
+
+def record_active_session(username: str, role: str, exp: int, iat: int) -> None:
+    """Track non-expired authenticated sessions by username+role."""
+    key = f"{username}:{role}"
+    with _session_lock:
+        _active_sessions[key] = {
+            "username": username,
+            "role": role,
+            "exp": int(exp),
+            "iat": int(iat),
+            "last_seen": int(time.time()),
+        }
+
+
+def get_active_sessions_summary() -> dict[str, Any]:
+    """Return active non-expired sessions and admin session count."""
+    now = int(time.time())
+    with _session_lock:
+        valid: list[dict[str, Any]] = []
+        for k in list(_active_sessions.keys()):
+            sess = _active_sessions[k]
+            if int(sess.get("exp", 0)) <= now or int(sess.get("iat", 0)) < _token_min_iat:
+                _active_sessions.pop(k, None)
+            else:
+                valid.append(dict(sess))
+        admin_count = sum(1 for s in valid if s.get("role") == "admin")
+        return {
+            "total_active_sessions": len(valid),
+            "active_admin_sessions": admin_count,
+            "sessions": valid,
+            "token_generation": _token_generation,
+        }
+
+
+def get_token_generation() -> tuple[int, int]:
+    """Return current (token_generation, token_min_iat)."""
+    with _session_lock:
+        return (_token_generation, _token_min_iat)
+
+
+def reset_token_generation(generation: int = 1, min_iat: int = 0) -> None:
+    """Reset token generation and min iat (intended for unit tests)."""
+    global _token_min_iat, _token_generation
+    with _session_lock:
+        _token_generation = int(generation)
+        _token_min_iat = int(min_iat)
+
+
+def rotate_token_generation() -> int:
+    """Invalidate previously issued interactive tokens and bump token generation."""
+    global _token_min_iat, _token_generation
+    with _session_lock:
+        _token_min_iat = int(time.time())
+        _token_generation += 1
+        _active_sessions.clear()
+        return _token_generation
 
 
 @dataclass(frozen=True)
@@ -122,6 +184,7 @@ def create_access_token(
         "sub": username,
         "username": username,
         "role": role,
+        "gen": _token_generation,
         "iat": now,
         "exp": now + max(1, int(ttl_minutes)) * 60,
     }
@@ -155,6 +218,18 @@ def decode_access_token(token: str, *, secret: Optional[str] = None) -> AuthUser
             detail="Invalid token claims",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    is_service_token = str(username).startswith("service:")
+    if not is_service_token:
+        iat = int(claims.get("iat", 0) or 0)
+        exp = int(claims.get("exp", 0) or 0)
+        gen = int(claims.get("gen", 1) or 1)
+        if gen < _token_generation or (_token_min_iat > 0 and iat < _token_min_iat):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session token rotated; please sign in again",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        record_active_session(str(username), role, exp, iat)
     return AuthUser(username=str(username), role=role)
 
 
@@ -240,6 +315,8 @@ def login_user(
         secret=secret,
         expires_minutes=sec_cfg.token_minutes,
     )
+    now_ts = int(time.time())
+    record_active_session(user.username, user.role, now_ts + sec_cfg.token_minutes * 60, now_ts)
     return {
         "access_token": token,
         "token": token,

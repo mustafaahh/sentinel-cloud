@@ -70,7 +70,11 @@ try:
     from vote_integrity import VoteIntegrityError, VoteIntegrityTracker
     from arena import ARENA_ATTACK_TYPES, ArenaError, ArenaManager
     from assistant import ASSISTANT_TOPICS, explain_topic
+    from insights import AnomalyManager, MetricsPersistence
     from overview import build_overview, compute_open_incidents
+    from p37_p38_routes import create_p37_p38_router
+    from scheduler_store import ScheduledJobStore
+    from security_posture import RuntimeSecurityConfig
 except ImportError:
     from app.audit import audit_logger  # type: ignore[no-redef]
     from app.auth import (  # type: ignore[no-redef]
@@ -113,7 +117,11 @@ except ImportError:
     from app.vote_integrity import VoteIntegrityError, VoteIntegrityTracker  # type: ignore[no-redef]
     from app.arena import ARENA_ATTACK_TYPES, ArenaError, ArenaManager  # type: ignore[no-redef]
     from app.assistant import ASSISTANT_TOPICS, explain_topic  # type: ignore[no-redef]
+    from app.insights import AnomalyManager, MetricsPersistence  # type: ignore[no-redef]
     from app.overview import build_overview, compute_open_incidents  # type: ignore[no-redef]
+    from app.p37_p38_routes import create_p37_p38_router  # type: ignore[no-redef]
+    from app.scheduler_store import ScheduledJobStore  # type: ignore[no-redef]
+    from app.security_posture import RuntimeSecurityConfig  # type: ignore[no-redef]
 
 try:
     from app.scheduler.placement import (
@@ -189,6 +197,10 @@ replacement_lock = asyncio.Lock()
 max_known_node_index = 3
 login_lockout = LoginLockoutManager(max_failures=5, lockout_seconds=60.0)
 security_tracker = SecurityTracker(max_events=20)
+runtime_security = RuntimeSecurityConfig()
+schedule_store = ScheduledJobStore()
+anomaly_manager = AnomalyManager()
+metrics_persistence = MetricsPersistence()
 vote_tracker = VoteIntegrityTracker()
 _acknowledged_incidents: set[str] = set()
 
@@ -922,8 +934,16 @@ async def metrics_collector_loop():
     logger.info("Metrics collector loop started")
     while True:
         try:
-            await metrics_collector.scrape_tick()
-            sla_engine.evaluate()
+            pt = await metrics_collector.scrape_tick()
+            sla_snap = sla_engine.evaluate()
+            open_inc = compute_open_incidents(
+                event_bus.store.get_all(),
+                nodes=nodes,
+                partition_active=bool(get_partition().get("active")),
+                sla_status=str(sla_snap.get("status", "ok")),
+                acknowledged_ids=_acknowledged_incidents,
+            )
+            metrics_persistence.maybe_persist(pt, nodes, open_incidents_count=len(open_inc))
         except asyncio.CancelledError:
             break
         except Exception as e:
@@ -1055,7 +1075,11 @@ def _get_client_ip(request: Request) -> str:
 @app.post("/api/auth/login")
 def post_auth_login(body: LoginRequest, request: Request):
     client_ip = _get_client_ip(request)
-    locked, remaining_s = login_lockout.is_locked(body.username, client_ip)
+    locked, remaining_s = (
+        login_lockout.is_locked(body.username, client_ip)
+        if runtime_security.login_lockout_enabled
+        else (False, 0.0)
+    )
     if locked:
         request.state.auth_user = body.username
         request.state.auth_role = "anonymous"
@@ -1087,7 +1111,11 @@ def post_auth_login(body: LoginRequest, request: Request):
     try:
         result = login_user(body.username, body.password)
     except HTTPException as exc:
-        locked_now, attempts, rem = login_lockout.record_failure(body.username, client_ip)
+        locked_now, attempts, rem = login_lockout.record_failure(
+            body.username,
+            client_ip,
+            enforce_lockout=runtime_security.login_lockout_enabled,
+        )
         request.state.auth_user = body.username
         request.state.auth_role = "anonymous"
         add_event(
@@ -2248,3 +2276,20 @@ async def websocket_endpoint(
         logger.debug("WebSocket connection ended: %s", e)
     finally:
         event_bus.unsubscribe(q)
+
+
+app.include_router(
+    create_p37_p38_router(
+        schedule_store=schedule_store,
+        runtime_security=runtime_security,
+        security_tracker=security_tracker,
+        login_lockout=login_lockout,
+        anomaly_manager=anomaly_manager,
+        metrics_persistence=metrics_persistence,
+        metrics_collector=metrics_collector,
+        sla_engine=sla_engine,
+        event_bus=event_bus,
+        add_event_fn=add_event,
+        overview_builder=_build_live_overview,
+    )
+)

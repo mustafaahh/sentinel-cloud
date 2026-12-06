@@ -9,6 +9,7 @@ COPY services/common/sentinel_common ./sentinel_common
 COPY services/controller .
 COPY config.yaml ./config.yaml
 COPY config ./config
+COPY experiments/results ./experiments/results
 
 EXPOSE 9000
 

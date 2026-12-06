@@ -17,11 +17,11 @@ const ROUTES = [
   { id: 'control', title: 'Control Center' },
   { id: 'storage', title: 'Intelligent Storage Command Center' },
   { id: 'filesystem', title: 'Distributed File System' },
-  { id: 'jobs', title: 'Batch Jobs' },
+  { id: 'jobs', title: 'Batch Job Orchestration' },
   { id: 'scheduler', title: 'Scheduler Lab' },
-  { id: 'tenants', title: 'SLA & Tenants' },
-  { id: 'security', title: 'Security' },
-  { id: 'insights', title: 'Insights' },
+  { id: 'tenants', title: 'Tenant and SLA Command Center' },
+  { id: 'security', title: 'Advanced Cyber Defense Center' },
+  { id: 'insights', title: 'Predictive Intelligence' },
   { id: 'deploy', title: 'One-Click Deploy' },
   { id: 'vote', title: 'Live Vote' },
   { id: 'arena', title: 'Attack Arena' },
@@ -132,7 +132,7 @@ async function main() {
         await protoPage.screenshot({ path: path.join(SCREENS_DIR, `prototype-control-${vp.label}.png`) });
       }
       await protoPage.setViewportSize({ width: 1440, height: 900 });
-      for (const pageId of ['storage', 'filesystem']) {
+      for (const pageId of ['storage', 'filesystem', 'jobs', 'scheduler', 'tenants', 'security', 'insights']) {
         await protoPage.click(`.nav-btn[data-page="${pageId}"]`);
         await protoPage.waitForTimeout(250);
         await protoPage.screenshot({ path: path.join(SCREENS_DIR, `prototype-${pageId}-1440.png`) });
@@ -289,6 +289,107 @@ async function main() {
       overflowFailures.push(`Expected 6 chunk server cards on File System, found ${chunkSrvCount}`);
     }
     await page.screenshot({ path: path.join(SCREENS_DIR, 'filesystem-1440-full.png'), fullPage: true });
+
+    // Batch Jobs checks (P37)
+    await page.evaluate(() => {
+      window.location.hash = '#/jobs';
+    });
+    await page.waitForSelector('.job-board', { timeout: 5000 });
+    await page.waitForTimeout(350);
+    const laneCount = await page.locator('.job-lane').count();
+    if (laneCount !== 4) {
+      overflowFailures.push(`Expected 4 job lanes on Batch Jobs, found ${laneCount}`);
+    }
+    await page.click('button:has-text("Submit job")');
+    await page.waitForSelector('.modal-backdrop.open', { timeout: 5000 });
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+    await page.screenshot({ path: path.join(SCREENS_DIR, 'jobs-1440-full.png'), fullPage: true });
+
+    // Scheduler Lab checks (P37)
+    await page.evaluate(() => {
+      window.location.hash = '#/scheduler';
+    });
+    await page.waitForSelector('.calendar-grid', { timeout: 5000 });
+    await page.waitForTimeout(350);
+    await page.click('button:has-text("Preview") >> nth=0');
+    await page.waitForTimeout(300);
+    await page.screenshot({ path: path.join(SCREENS_DIR, 'scheduler-1440-full.png'), fullPage: true });
+
+    // Tenants & SLA checks (P37)
+    await page.evaluate(() => {
+      window.location.hash = '#/tenants';
+    });
+    await page.waitForSelector('.tenant-card', { timeout: 5000 });
+    await page.waitForTimeout(350);
+    const tenantCount = await page.locator('.tenant-card').count();
+    if (tenantCount < 3) {
+      overflowFailures.push(`Expected >= 3 tenant cards on Tenants & SLA, found ${tenantCount}`);
+    }
+    await page.screenshot({ path: path.join(SCREENS_DIR, 'tenants-1440-full.png'), fullPage: true });
+
+    // Security Center checks (P38)
+    await page.evaluate(() => {
+      window.location.hash = '#/security';
+    });
+    await page.waitForSelector('.soc-banner', { timeout: 5000 });
+    await page.waitForTimeout(350);
+    await page.screenshot({ path: path.join(SCREENS_DIR, 'security-1440-full.png'), fullPage: true });
+
+    // Insights checks (P38)
+    await page.evaluate(() => {
+      window.location.hash = '#/insights';
+    });
+    await page.waitForSelector('input[aria-label="Replay timeline scrubber"]', { timeout: 5000 });
+    await page.waitForTimeout(550);
+    if (!ALLOW_SIMULATION) {
+      const simTextCount = await page.locator('text=Simulation Mode').count();
+      if (simTextCount > 0) {
+        overflowFailures.push('Insights page unexpectedly displayed Simulation Mode while LIVE');
+      }
+      const csvLoaded = await page.locator('text=CSV LOADED').count();
+      if (csvLoaded === 0) {
+        overflowFailures.push('Insights page missing CSV LOADED badge from /api/experiments/results');
+      }
+    }
+    await page.screenshot({ path: path.join(SCREENS_DIR, 'insights-1440-full.png'), fullPage: true });
+
+    // Public /status page checks without login (P38)
+    const statusCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const statusPage = await statusCtx.newPage();
+    statusPage.on('pageerror', (err) => consoleErrors.push(`status pageerror: ${err.message}`));
+    statusPage.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        consoleErrors.push(`status console.error: ${msg.text()}`);
+      }
+    });
+    await statusPage.goto(`${DASHBOARD_URL}/status`, { waitUntil: 'domcontentloaded' });
+    await statusPage.waitForSelector('.public-status-shell', { timeout: 10000 });
+    await statusPage.waitForFunction(
+      (allowSim) => {
+        const el = document.querySelector('.public-status-shell');
+        const src = el?.getAttribute('data-status-source');
+        if (!src || src === 'loading') return false;
+        return allowSim ? true : src === 'live';
+      },
+      ALLOW_SIMULATION,
+      { timeout: 10000 }
+    );
+    await statusPage.waitForTimeout(200);
+    const statusLoginCount = await statusPage.locator('#login-username').count();
+    if (statusLoginCount > 0) {
+      overflowFailures.push('/status unexpectedly showed login form');
+    }
+    for (const vp of VIEWPORTS) {
+      await statusPage.setViewportSize({ width: vp.width, height: vp.height });
+      await statusPage.waitForTimeout(200);
+      const ovf = await statusPage.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+      if (ovf) {
+        overflowFailures.push(`status-${vp.label}: horizontal overflow detected`);
+      }
+      await statusPage.screenshot({ path: path.join(SCREENS_DIR, `status-${vp.label}.png`), fullPage: vp.label === '1440' });
+    }
+    await statusCtx.close();
 
     await page.evaluate(() => {
       window.location.hash = '#/control';

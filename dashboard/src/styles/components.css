@@ -1452,3 +1452,522 @@
     display: none;
   }
 }
+
+/* ============================================================================
+   P37 & P38: Batch Jobs, Scheduler Lab, Tenants/SLA, Security, Insights, Status
+   ============================================================================ */
+
+.form-field {
+  display: grid;
+  gap: 5px;
+}
+
+.form-field > span {
+  font: 9px var(--mono);
+  letter-spacing: 0.1em;
+  color: var(--muted);
+  text-transform: uppercase;
+}
+
+.input-ctrl {
+  background: var(--surface2);
+  border: 1px solid var(--line2);
+  color: var(--text);
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  min-width: 0;
+  width: 100%;
+}
+
+.input-ctrl::placeholder {
+  color: var(--subtle);
+}
+
+/* Batch Jobs 4-lane Kanban & Live Worker Gantt */
+.job-board {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 11px;
+}
+
+.job-lane {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 10px;
+  background: var(--surface2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.job-lane-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+.job-card {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px;
+  background: var(--surface);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: border-color 0.14s ease, transform 0.14s ease;
+}
+
+.job-card:hover,
+.job-card.selected {
+  border-color: var(--violet);
+}
+
+.job-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.job-card-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.gantt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.gantt-row {
+  display: grid;
+  grid-template-columns: 150px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface2);
+}
+
+.gantt-track {
+  position: relative;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+
+.gantt-bar {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  border-radius: 4px;
+  background: linear-gradient(90deg, var(--violet), #b898ff);
+  color: #fff;
+  font-size: 9.5px;
+  font-family: var(--mono);
+  padding: 0 5px;
+  display: flex;
+  align-items: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gantt-bar.reduce {
+  background: linear-gradient(90deg, var(--cyan), #72d5ea);
+  color: #0b111a;
+}
+
+.gantt-bar.failed {
+  background: var(--red);
+  color: #fff;
+}
+
+/* Scheduler Lab Workload Calendar */
+.calendar-wrap {
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.calendar-grid {
+  display: grid;
+  grid-template-columns: 68px repeat(7, minmax(76px, 1fr));
+  min-width: 640px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.cal-head-cell,
+.cal-time-cell,
+.cal-cell {
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  padding: 7px 6px;
+  font-size: 11px;
+}
+
+.cal-head-cell {
+  background: var(--surface2);
+  font-weight: 600;
+  text-align: center;
+  color: var(--muted);
+  letter-spacing: 0.04em;
+}
+
+.cal-time-cell {
+  background: var(--surface2);
+  font-family: var(--mono);
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cal-cell {
+  min-height: 54px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.cal-cell:hover {
+  background: var(--surface2);
+}
+
+.cal-event {
+  border-radius: 7px;
+  padding: 4px 6px;
+  background: rgba(155, 112, 255, 0.16);
+  border: 1px solid rgba(155, 112, 255, 0.45);
+  font-size: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.cal-event-del {
+  background: none;
+  border: 0;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 12px;
+  line-height: 1;
+}
+
+/* Tenants & SLA */
+.tenant-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.tenant-card {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 13px;
+  background: var(--surface2);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tenant-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.tenant-mark {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: linear-gradient(135deg, var(--violet), #6445b5);
+  color: #fff;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.tenant-sla {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 12px;
+}
+
+/* Security Center */
+.soc-banner {
+  background: linear-gradient(110deg, #391c2b, #19131d);
+  border: 1px solid #73334b;
+  border-radius: 13px;
+  padding: 18px 20px;
+  color: #fff;
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 14px;
+}
+
+.soc-score {
+  font-size: clamp(30px, 4vw, 44px);
+  font-weight: 800;
+  letter-spacing: -0.06em;
+  line-height: 1;
+  color: #ff8296;
+}
+
+.soc-score span {
+  font-size: 16px;
+  font-weight: 600;
+  margin-left: 2px;
+}
+
+.soc-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  text-align: right;
+}
+
+.soc-metric {
+  display: grid;
+  gap: 3px;
+}
+
+.soc-metric-label {
+  font: 9px var(--mono);
+  color: #d8bfc9;
+  letter-spacing: 0.08em;
+}
+
+.soc-metric strong {
+  font-size: 26px;
+  font-weight: 800;
+  color: #ff8296;
+  line-height: 1.05;
+}
+
+.soc-metric small {
+  font-size: 10px;
+  color: #d8bfc9;
+}
+
+.threat-map {
+  position: relative;
+  height: 240px;
+  border-radius: 12px;
+  border: 1px solid #73334b66;
+  background: radial-gradient(ellipse at center, #5d243e66, transparent 58%), #110f17;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.threat-map::before,
+.threat-map::after {
+  content: '';
+  position: absolute;
+  inset: 12% 5%;
+  border: 1px solid #ff668a30;
+  border-radius: 50%;
+  transform: rotate(-18deg);
+  pointer-events: none;
+}
+
+.threat-map::after {
+  inset: 26% 15%;
+  transform: rotate(25deg);
+}
+
+.threat-ring {
+  position: absolute;
+  border: 1px dashed rgba(255, 102, 138, 0.22);
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+.threat-point {
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  border: 2px solid #110f17;
+  cursor: pointer;
+  padding: 0;
+  z-index: 2;
+}
+
+.threat-point.critical {
+  background: #ff668a;
+  box-shadow: 0 0 0 6px #ff668a24, 0 0 20px #ff668a;
+}
+
+.threat-point.warning {
+  background: var(--amber);
+  box-shadow: 0 0 0 5px rgba(241, 183, 92, 0.2), 0 0 14px var(--amber);
+}
+
+.threat-point.info {
+  background: var(--cyan);
+  box-shadow: 0 0 0 5px rgba(102, 215, 232, 0.2), 0 0 12px var(--cyan);
+}
+
+.defence-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+  gap: 10px;
+}
+
+.defence-row:last-child {
+  border-bottom: 0;
+}
+
+.finding {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.finding:last-child {
+  border-bottom: 0;
+}
+
+/* Insights & Tooltip & Replay */
+.chart-tooltip {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  background: var(--surface2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 4px 8px;
+  font-size: 11px;
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.provenance-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.replay-nodes-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.replay-node-chip {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 6px 8px;
+  background: var(--surface2);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+
+/* Public /status Page */
+.public-status-shell {
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--text);
+  padding: 28px 20px 80px;
+}
+
+.public-status-container {
+  max-width: 1040px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.public-status-topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.public-components-grid,
+.public-zones-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 1050px) {
+  .tenant-grid,
+  .public-components-grid,
+  .public-zones-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .soc-banner {
+    grid-template-columns: 1fr;
+  }
+  .soc-metrics {
+    text-align: left;
+  }
+  .replay-nodes-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 820px) {
+  .job-board {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .gantt-row {
+    grid-template-columns: 1fr;
+    gap: 6px;
+  }
+}
+
+@media (max-width: 560px) {
+  .job-board,
+  .tenant-grid,
+  .soc-metrics,
+  .public-components-grid,
+  .public-zones-grid,
+  .replay-nodes-grid {
+    grid-template-columns: 1fr;
+  }
+}
