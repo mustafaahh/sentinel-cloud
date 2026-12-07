@@ -43,6 +43,10 @@ def compute_open_incidents(
         node = evt.get("node")
         data = evt.get("data") if isinstance(evt.get("data"), dict) else {}
 
+        if etype == "demo_reset":
+            open_map.clear()
+            continue
+
         if etype in ("node_suspect", "node_failed") and node:
             open_map[f"node:{node}"] = dict(evt)
             continue

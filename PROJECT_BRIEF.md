@@ -18,7 +18,7 @@ gateway/ (nginx.conf, generated/upstreams.conf, generated/apps/)
 services/ 
 common/sentinel_common/ (models, events, config, logging) 
 api/app/ (the demo web service, many copies) 
-controller/app/ (the manager, hosting.py, hosting_detect.py) 
+controller/app/ (the manager, hosting.py, hosting_detect.py, demo_reset.py) 
 storage/app/ (replicated key-value node, 3 copies) 
 fs_master/app/, fs_chunk/app/ (Sentinel FS) 
 batch_master/app/, batch_worker/app/ (MapReduce) 
@@ -70,6 +70,7 @@ Controller (port 9000):
 - GET /api/chaos/active -> list active chaos faults with seconds remaining
 - POST /api/events/acknowledge -> acknowledge one or all open incidents (operator or admin)
 - POST /api/demo/reset -> clear faults, heal partitions, restart stopped containers, and reset incident/lab counters (operator or admin)
+- POST /api/reset -> full presentation demo reset: clear all active chaos faults and partitions, restore API replicas to default (3), reset consistency checker, clear votes and arena data, restart missing/stopped containers to healthy, clear acknowledged/open incidents, and publish demo_reset event (admin only)
 - GET /api/metrics/summary -> latest aggregated metrics summary (rps, error_rate, p50, p95, p99, cpu_percent, healthy_nodes)
 - GET /api/metrics/history?seconds=120 -> list of metrics summary points for the given past seconds (max 600)
 - GET /api/config/autoscale -> read autoscale configuration (thresholds, windows, cooldown, mode, limits, replicas)

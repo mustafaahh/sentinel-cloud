@@ -192,7 +192,7 @@ export async function triggerChaosAction(
 }
 
 export async function resetDemo(token: string): Promise<Record<string, unknown>> {
-  return requestJson<Record<string, unknown>>('/api/demo/reset', {
+  return requestJson<Record<string, unknown>>('/api/reset', {
     method: 'POST',
     token,
   });

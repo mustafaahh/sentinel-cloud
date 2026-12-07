@@ -42,7 +42,8 @@ try:
     from cache_stats import aggregate_cache_stats, load_initial_cache_config
     from checker import checker
     from chunk_recovery import ChunkRecoveryManager
-    from docker_manager import set_docker_client, start_api, start_chunk, start_storage
+    from demo_reset import execute_demo_reset
+    from docker_manager import remove_container, set_docker_client, start_api, start_chunk, start_storage
     from fs_proxy import (
         delete_fs_file,
         download_fs_file,
@@ -93,7 +94,8 @@ except ImportError:
     from app.cache_stats import aggregate_cache_stats, load_initial_cache_config  # type: ignore[no-redef]
     from app.checker import checker  # type: ignore[no-redef]
     from app.chunk_recovery import ChunkRecoveryManager  # type: ignore[no-redef]
-    from app.docker_manager import set_docker_client, start_api, start_chunk, start_storage  # type: ignore[no-redef]
+    from app.demo_reset import execute_demo_reset  # type: ignore[no-redef]
+    from app.docker_manager import remove_container, set_docker_client, start_api, start_chunk, start_storage  # type: ignore[no-redef]
     from app.fs_proxy import (  # type: ignore[no-redef]
         delete_fs_file,
         download_fs_file,
@@ -1392,38 +1394,49 @@ def get_chaos_active(_user: AuthUser = Depends(require_viewer)):
     return chaos_engine.get_active()
 
 
+async def _reset_health_check(name: str, role: str) -> tuple[bool, bool, float]:
+    if role == "app":
+        return await _check_app_health_async(name)
+    return await _bounded_health_check(name, role)
+
+
+async def _run_full_demo_reset() -> dict[str, Any]:
+    return await execute_demo_reset(
+        chaos_engine=chaos_engine,
+        autoscaler=autoscaler,
+        checker=checker,
+        vote_tracker=vote_tracker,
+        arena_manager=arena_manager,
+        vote_lab=vote_lab,
+        ramp_runner=ramp_runner,
+        nodes=nodes,
+        node_factory=NodeState,
+        notify_node_changed=notify_node_changed,
+        add_event=add_event,
+        event_bus=event_bus,
+        acknowledged_incidents=_acknowledged_incidents,
+        docker_client=docker_client,
+        start_api_fn=start_api,
+        start_storage_fn=start_storage,
+        start_chunk_fn=start_chunk,
+        remove_container_fn=remove_container,
+        sync_upstreams_fn=sync_upstreams,
+        health_checker=_reset_health_check,
+        replacement_lock=replacement_lock,
+        network_name=NETWORK_NAME,
+    )
+
+
+@app.post("/api/reset")
+async def post_full_reset(_user: AuthUser = Depends(require_admin)):
+    """Restore full cluster state to baseline (admin only)."""
+    return await _run_full_demo_reset()
+
+
 @app.post("/api/demo/reset")
 async def post_demo_reset(_user: AuthUser = Depends(require_operator)):
-    await chaos_engine.apply("recover_all", {})
-    restarted: list[str] = []
-    if docker_client:
-        try:
-            containers = await asyncio.to_thread(docker_client.containers.list, all=True)
-            for c in containers:
-                c_name = str(getattr(c, "name", "") or "")
-                labels = getattr(c, "labels", None) or {}
-                if (labels.get("sentinel.managed") == "true" or c_name == "redis") and getattr(c, "status", "") != "running":
-                    try:
-                        await asyncio.to_thread(c.start)
-                        restarted.append(c_name)
-                    except Exception:
-                        pass
-        except Exception as exc:
-            logger.warning("Demo reset container start sweep failed: %s", exc)
-    _acknowledged_incidents.clear()
-    await vote_lab.stop_all()
-    await ramp_runner.stop()
-    await checker.reset()
-    await vote_tracker.reset()
-    arena_manager.reset()
-    add_event(
-        event_type="demo_reset",
-        node="controller",
-        message="Cluster faults, partitions, alerts, and lab counters reset to baseline",
-        severity="info",
-        data={"restarted": restarted},
-    )
-    return {"status": "ok", "restarted": restarted}
+    """Restore cluster faults, replicas, and labs to baseline (operator or admin)."""
+    return await _run_full_demo_reset()
 
 
 @app.get("/api/metrics/summary")

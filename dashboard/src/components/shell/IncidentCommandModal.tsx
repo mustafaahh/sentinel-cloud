@@ -12,7 +12,7 @@ import {
   resetDemo,
   triggerChaosAction,
 } from '../../lib/api.js';
-import { canTriggerChaos } from '../../lib/auth.js';
+import { canAdmin, canTriggerChaos } from '../../lib/auth.js';
 import { Badge } from '../ui/index.js';
 import { Modal } from './Modal.js';
 
@@ -110,6 +110,7 @@ export const IncidentCommandModal: React.FC<IncidentCommandModalProps> = ({
   onUnauthorized,
 }) => {
   const canAct = canTriggerChaos(session);
+  const isAdmin = canAdmin(session);
   const isSim = connectionMode === 'simulation';
 
   const [activeFaults, setActiveFaults] = useState<ActiveFault[]>([]);
@@ -119,11 +120,13 @@ export const IncidentCommandModal: React.FC<IncidentCommandModalProps> = ({
     message: string;
     run: () => Promise<void>;
   } | null>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (!open) {
       setPendingConfirm(null);
+      setConfirmReset(false);
       return;
     }
     setActiveFaults(overview?.active_faults ?? []);
@@ -236,34 +239,34 @@ export const IncidentCommandModal: React.FC<IncidentCommandModalProps> = ({
   };
 
   const handleResetDemo = () => {
-    if (!canAct) return;
-    setPendingConfirm({
-      label: 'Reset demo',
-      message: 'Recover all faults, heal partitions, restart stopped containers, and clear incidents & lab counters?',
-      run: async () => {
-        if (isSim || !session.token) {
-          onResetLocal();
-          onNotify('Demo reset', 'Simulated alerts cleared.', 'green');
-          return;
-        }
-        setBusy(true);
-        try {
-          await resetDemo(session.token);
-          onResetLocal();
-          setActiveFaults([]);
-          onNotify('Demo reset complete', 'All cluster faults, containers, and labs restored.', 'green');
-          await onAfterAction();
-        } catch (err) {
-          if (err instanceof ApiError && err.isUnauthorized) {
-            onUnauthorized();
-            return;
-          }
-          onNotify('Reset failed', err instanceof Error ? err.message : 'Demo reset failed', 'red');
-        } finally {
-          setBusy(false);
-        }
-      },
-    });
+    if (!isAdmin || busy) return;
+    setConfirmReset(true);
+  };
+
+  const executeResetDemo = async () => {
+    if (!isAdmin || busy) return;
+    setConfirmReset(false);
+    if (isSim || !session.token) {
+      onResetLocal();
+      onNotify('Demo reset', 'Demo reset. All systems healthy.', 'green');
+      return;
+    }
+    setBusy(true);
+    try {
+      await resetDemo(session.token);
+      onResetLocal();
+      setActiveFaults([]);
+      await onAfterAction();
+      onNotify('Demo reset', 'Demo reset. All systems healthy.', 'green');
+    } catch (err) {
+      if (err instanceof ApiError && err.isUnauthorized) {
+        onUnauthorized();
+        return;
+      }
+      onNotify('Reset failed', err instanceof Error ? err.message : 'Demo reset failed', 'red');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const openIncidents = overview?.open_incidents ?? [];
@@ -399,14 +402,6 @@ export const IncidentCommandModal: React.FC<IncidentCommandModalProps> = ({
             >
               Run scenario
             </button>
-            <button
-              type="button"
-              className="secondary-btn"
-              disabled={busy}
-              onClick={handleResetDemo}
-            >
-              Reset demo
-            </button>
           </div>
         </>
       )}
@@ -438,6 +433,56 @@ export const IncidentCommandModal: React.FC<IncidentCommandModalProps> = ({
           ))}
         </div>
       )}
+
+      <div className="divider" />
+      <div className="reset-demo-footer" data-testid="reset-demo-footer">
+        <div className="reset-demo-footer-row">
+          <div>
+            <strong style={{ fontSize: 12 }}>Demo Presentation Reset</strong>
+            <div className="small muted">
+              {isAdmin
+                ? 'Clear chaos & partitions, restore 3 API nodes, reset checker/votes/arena, and restart missing containers.'
+                : 'Admin role required to reset the entire demo.'}
+            </div>
+          </div>
+          <button
+            type="button"
+            className="primary-btn reset-demo-btn"
+            disabled={!isAdmin || busy}
+            onClick={handleResetDemo}
+          >
+            {busy ? 'Resetting...' : 'Reset Demo'}
+          </button>
+        </div>
+
+        {confirmReset && (
+          <div className="confirm-strip" role="alert" style={{ marginTop: 2 }}>
+            <div>
+              <strong>Confirm Demo Reset</strong>
+              <div className="small muted">Are you sure you want to reset the entire demo?</div>
+            </div>
+            <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="primary-btn reset-demo-btn"
+                style={{ padding: '7px 12px', fontSize: 11 }}
+                disabled={busy}
+                onClick={() => void executeResetDemo()}
+              >
+                Confirm
+              </button>
+              <button
+                type="button"
+                className="secondary-btn"
+                disabled={busy}
+                onClick={() => setConfirmReset(false)}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
     </Modal>
   );
 };

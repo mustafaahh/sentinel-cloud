@@ -800,6 +800,32 @@
   font-size: 11px;
 }
 
+.reset-demo-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--red) 40%, var(--line));
+  background: color-mix(in srgb, var(--red) 7%, var(--surface2));
+}
+
+.reset-demo-footer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.reset-demo-btn {
+  border-color: color-mix(in srgb, var(--red) 75%, white 10%);
+  background: linear-gradient(135deg, #ff647e, #d63b5a);
+  box-shadow: 0 6px 18px #ff647e33;
+  padding: 10px 18px;
+  font-size: 12px;
+}
+
 .fault-list {
   display: grid;
   gap: 6px;

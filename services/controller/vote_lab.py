@@ -230,6 +230,11 @@ class VoteLabManager:
         self._bots_task = asyncio.create_task(_bot_loop())
         return {"bots_enabled": True, "bots_cast": self._bots_cast, "poll": poll}
 
+    def reset_state(self) -> None:
+        """Reset Vote Lab cached poll results and bot vote counter."""
+        self._bots_cast = 0
+        self._last_poll_data.clear()
+
     async def stop_all(self) -> None:
         """Stop continuous bots and cancel active batch retry tasks."""
         self._bots_enabled = False
