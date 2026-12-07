@@ -29,6 +29,11 @@ class HostedApp:
     autoscale: bool = False
     version: int = 1
     sample: Optional[str] = None
+    stack: str = "static"  # "static", "python", "node", or "image"
+    port: int = 80
+    mem_limit_mb: Optional[int] = None
+    cpu_limit: Optional[float] = None
+    deploy_type: str = "static"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -66,6 +71,11 @@ def load_apps_store(path: Path) -> dict[str, HostedApp]:
                         autoscale=bool(item.get("autoscale", False)),
                         version=int(item.get("version", 1)),
                         sample=item.get("sample"),
+                        stack=str(item.get("stack", "image" if item.get("source") == "image" else "static")),
+                        port=int(item.get("port", 80)),
+                        mem_limit_mb=int(item["mem_limit_mb"]) if item.get("mem_limit_mb") is not None else None,
+                        cpu_limit=float(item["cpu_limit"]) if item.get("cpu_limit") is not None else None,
+                        deploy_type=str(item.get("deploy_type", "static")),
                     )
     except Exception as exc:
         logger.warning("Failed to load apps store %s: %s", path, exc)
@@ -128,6 +138,11 @@ def serialize_app(app: HostedApp, replicas: list[Any]) -> dict[str, Any]:
         "desired_replicas": app.desired_replicas,
         "healthy_replicas": healthy_count,
         "source": app.source,
+        "stack": app.stack,
+        "port": int(app.port or 80),
+        "deploy_type": app.deploy_type,
+        "mem_limit_mb": int(app.mem_limit_mb) if app.mem_limit_mb is not None else None,
+        "cpu_limit": float(app.cpu_limit) if app.cpu_limit is not None else None,
         "image": app.image,
         "created_at": app.created_at,
         "autoscale": bool(app.autoscale),
@@ -161,6 +176,9 @@ class ReleaseRecord:
     sample: Optional[str] = None
     snapshot_path: Optional[str] = None
     note: str = ""
+    stack: str = "static"
+    port: int = 80
+    deploy_type: str = "static"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -197,6 +215,9 @@ class HostingReleaseStore:
                         sample=item.get("sample"),
                         snapshot_path=item.get("snapshot_path"),
                         note=str(item.get("note", "")),
+                        stack=str(item.get("stack", "static")),
+                        port=int(item.get("port", 80)),
+                        deploy_type=str(item.get("deploy_type", "static")),
                     )
                     for idx, item in enumerate(raw)
                     if isinstance(item, dict) and item.get("app_name")
@@ -226,6 +247,9 @@ class HostingReleaseStore:
         note: str = "",
         zip_bytes: Optional[bytes] = None,
         snapshot_path: Optional[str] = None,
+        stack: str = "static",
+        port: int = 80,
+        deploy_type: str = "static",
     ) -> ReleaseRecord:
         resolved_snapshot = snapshot_path
         if zip_bytes is not None:
@@ -250,6 +274,9 @@ class HostingReleaseStore:
             sample=sample,
             snapshot_path=resolved_snapshot,
             note=note,
+            stack=stack,
+            port=int(port or 80),
+            deploy_type=deploy_type,
         )
         self._records.append(rec)
         if len(self._records) > self.max_records:

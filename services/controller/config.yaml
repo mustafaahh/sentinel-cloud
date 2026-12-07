@@ -68,6 +68,9 @@ hosting:
   max_zip_mb: 10
   app_cpu: 0.25
   app_mem_mb: 64
+  fullstack_cpu: 0.5
+  fullstack_mem_mb: 512
+  fullstack_replicas: 1
   allowed_images:
     - nginx:alpine
     - httpd:alpine

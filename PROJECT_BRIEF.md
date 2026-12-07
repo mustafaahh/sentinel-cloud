@@ -18,7 +18,7 @@ gateway/ (nginx.conf, generated/upstreams.conf, generated/apps/)
 services/ 
 common/sentinel_common/ (models, events, config, logging) 
 api/app/ (the demo web service, many copies) 
-controller/app/ (the manager, hosting.py) 
+controller/app/ (the manager, hosting.py, hosting_detect.py) 
 storage/app/ (replicated key-value node, 3 copies) 
 fs_master/app/, fs_chunk/app/ (Sentinel FS) 
 batch_master/app/, batch_worker/app/ (MapReduce) 
@@ -40,7 +40,7 @@ docs/
 - Docker networks: sentinel_edge (gateway, api, controller, dashboard) and sentinel_data (api, controller, storage, fs, batch, redis) 
 - Zones: zone-a, zone-b, zone-c, assigned round robin to every node 
 - Every managed container has labels: sentinel.managed=true, sentinel.role=<api|storage|chunk|worker|app>, sentinel.zone=<zone> 
-- Hosted app containers: app-<name>-<i>, internal port 80, label sentinel.app=<name>, routed at http://<name>.localhost:8080 and http://localhost:8080/apps/<name>/ 
+- Hosted app containers: app-<name>-<i>, internal port 80 (or 8000 Python / 3000 Node for auto-detect full-stack apps), label sentinel.app=<name>, routed at http://<name>.localhost:8080 and http://localhost:8080/apps/<name>/ 
 
 ## 5. Node states 
 starting, healthy, suspect, failed, replacing, draining 
@@ -106,7 +106,7 @@ Controller (port 9000):
 - POST /api/auth/login body: {username, password} -> JWT access token with username and role (public; 5 failed logins per user+IP lock for 60s with HTTP 429)
 - GET /api/security/summary -> blocked counts by type (flood, bruteforce, oversize, injection, cross_tenant), last 20 blocked events, and active lockouts (viewer)
 - GET /api/audit?limit=100 -> recent non-GET controller audit log entries from /data/audit.log (admin only)
-- POST /api/apps -> deploy a hosted app (name regex ^[a-z][a-z0-9-]{2,20}$, replicas 1..6 default 3) from multipart static zip (<=10 MB, builds sentinel-app-<name> from nginx:alpine) or allowlisted image (hosting.allowed_images); starts spread replicas on edge network (64m), writes Gateway Nginx routing & reloads, returns public links (admin or operator)
+- POST /api/apps -> deploy a hosted app (name regex ^[a-z][a-z0-9-]{2,20}$, replicas 1..6 default 3) from multipart static zip (<=10 MB, builds sentinel-app-<name> from nginx:alpine), auto-detect project zip (type="auto_detect": Python requirements.txt on port 8000, Node package.json on port 3000 with 1 replica / 512m / 0.5 CPU, or static Nginx fallback), or allowlisted image (hosting.allowed_images); starts spread replicas on edge network (64m static / 512m full-stack), writes Gateway Nginx routing & reloads, returns public links (admin or operator)
 - GET /api/apps -> list deployed hosted apps with replica health and public links (viewer)
 - GET /api/apps/{name} -> inspect one hosted app, containers, and public links (viewer)
 - DELETE /api/apps/{name} -> remove Gateway Nginx configs, app containers, node state, and built zip image (admin or operator)

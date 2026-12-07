@@ -291,6 +291,9 @@ def get_hosting_config(config_path: str | Path | None = None) -> dict[str, Any]:
         "max_zip_mb": max(1, int(hosting.get("max_zip_mb", 10))),
         "app_cpu": max(0.05, float(hosting.get("app_cpu", 0.25))),
         "app_mem_mb": max(32, int(hosting.get("app_mem_mb", 64))),
+        "fullstack_cpu": max(0.05, float(hosting.get("fullstack_cpu", 0.5))),
+        "fullstack_mem_mb": max(64, int(hosting.get("fullstack_mem_mb", 512))),
+        "fullstack_replicas": max(1, int(hosting.get("fullstack_replicas", 1))),
         "allowed_images": allowed_images,
     }
 

@@ -9,6 +9,7 @@ import re
 import time
 from typing import Any, Optional
 
+from hosting_detect import FULLSTACK_STACKS
 from hosting_docker import reload_gateway_nginx, remove_app_image, remove_container_safe, stop_container_safe
 from hosting_nginx import get_apps_conf_dir, remove_app_nginx_conf
 from hosting_store import load_apps_store, parse_replica_count, replica_sort_key, save_apps_store, serialize_app
@@ -31,6 +32,7 @@ def _mark_replica_healthy(manager: Any, replica_name: str) -> Any:
 def startup_sync_apps(manager: Any) -> None:
     """Load saved apps, scan existing app containers, and refresh Nginx configs."""
     manager._apps = load_apps_store(manager.apps_store_path)
+    manager._app_ports = {name: int(getattr(app, "port", 80) or 80) for name, app in manager._apps.items()}
     client = manager.docker_client_getter()
     if client is not None:
         try:
@@ -71,6 +73,7 @@ async def delete_hosted_app(manager: Any, name: str) -> dict[str, Any]:
     """Delete an app: remove Nginx routing, containers, node records, and built image."""
     async with manager._get_lock(name):
         app = manager._apps.pop(name, None)
+        manager._app_ports.pop(name, None)
         if app is None:
             raise HostingError(404, f"App '{name}' not found")
         manager._save()
@@ -140,6 +143,8 @@ async def scale_hosted_app(manager: Any, name: str, replicas: int) -> dict[str, 
         app = manager._apps.get(name)
         if app is None:
             raise HostingError(404, f"App '{name}' not found")
+        if getattr(app, "stack", "static") in FULLSTACK_STACKS and target != 1:
+            raise HostingError(400, "Full-stack apps are limited to 1 replica")
         app.desired_replicas = target
         manager._save()
         active = manager._app_nodes(name, active_only=True)

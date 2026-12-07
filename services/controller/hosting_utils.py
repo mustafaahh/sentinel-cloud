@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 import re
 import tarfile
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 from urllib.parse import parse_qs
 import zipfile
 
@@ -71,13 +71,23 @@ def _unwrap_single_root(files: dict[str, bytes]) -> dict[str, bytes]:
     return stripped
 
 
-def validate_and_extract_static_zip(
+def _validate_static_entry(rel_path: str, ext: str) -> None:
+    if ext in EXECUTABLE_EXTENSIONS:
+        raise HostingError(400, f"Executable file type not allowed: {rel_path}")
+    if not ext or ext not in STATIC_EXTENSIONS:
+        raise HostingError(400, f"Only static files are accepted (rejected {rel_path})")
+
+
+def extract_zip_entries(
     zip_bytes: bytes,
+    *,
     max_zip_mb: int = 10,
     max_files: int = MAX_ARCHIVE_FILES,
     max_uncompressed_bytes: int = MAX_UNCOMPRESSED_BYTES,
+    entry_validator: Optional[Callable[[str, str], None]] = None,
+    empty_detail: str = "Zip archive contains no files",
 ) -> dict[str, bytes]:
-    """Validate zip archive size/paths/extensions and return normalized {rel_path: bytes}."""
+    """Safely validate and extract a zip archive into normalized {rel_path: bytes}."""
     max_bytes = int(max_zip_mb) * 1024 * 1024
     if not zip_bytes:
         raise HostingError(400, "Uploaded zip archive is empty")
@@ -96,7 +106,7 @@ def validate_and_extract_static_zip(
         for info in zf.infolist():
             mode = (info.external_attr >> 16) & 0o170000
             if mode == 0o120000:
-                raise HostingError(400, f"Symlinks are not allowed in static site zip: {info.filename}")
+                raise HostingError(400, f"Symlinks are not allowed in site zip: {info.filename}")
             if "\x00" in info.filename:
                 raise HostingError(400, "Null byte in archive path is not allowed")
 
@@ -116,10 +126,8 @@ def validate_and_extract_static_zip(
 
             rel_path = "/".join(clean_parts)
             ext = Path(clean_parts[-1]).suffix.lower()
-            if ext in EXECUTABLE_EXTENSIONS:
-                raise HostingError(400, f"Executable file type not allowed: {rel_path}")
-            if not ext or ext not in STATIC_EXTENSIONS:
-                raise HostingError(400, f"Only static files are accepted (rejected {rel_path})")
+            if entry_validator is not None:
+                entry_validator(rel_path, ext)
 
             if len(extracted) >= max_files:
                 raise HostingError(400, f"Zip archive exceeds maximum file count ({max_files})")
@@ -133,8 +141,45 @@ def validate_and_extract_static_zip(
             extracted[rel_path] = data
 
     if not extracted:
-        raise HostingError(400, "Zip archive contains no static files")
+        raise HostingError(400, empty_detail)
     return _unwrap_single_root(extracted)
+
+
+def validate_and_extract_static_zip(
+    zip_bytes: bytes,
+    max_zip_mb: int = 10,
+    max_files: int = MAX_ARCHIVE_FILES,
+    max_uncompressed_bytes: int = MAX_UNCOMPRESSED_BYTES,
+) -> dict[str, bytes]:
+    """Validate static site zip archive and return normalized {rel_path: bytes}."""
+    return extract_zip_entries(
+        zip_bytes,
+        max_zip_mb=max_zip_mb,
+        max_files=max_files,
+        max_uncompressed_bytes=max_uncompressed_bytes,
+        entry_validator=_validate_static_entry,
+        empty_detail="Zip archive contains no static files",
+    )
+
+
+def write_files_to_tar(tf: tarfile.TarFile, files: dict[str, bytes], *, prefix: str = "") -> None:
+    """Write normalized files and intermediate directory entries into an open TarFile."""
+    seen_dirs: set[str] = set()
+    for rel_path, content in sorted(files.items()):
+        archive_path = f"{prefix}{rel_path}"
+        parent = str(Path(archive_path).parent).replace("\\", "/")
+        while parent and parent != "." and parent not in seen_dirs:
+            seen_dirs.add(parent)
+            dir_info = tarfile.TarInfo(parent)
+            dir_info.type = tarfile.DIRTYPE
+            dir_info.mode = 0o755
+            tf.addfile(dir_info)
+            parent = str(Path(parent).parent).replace("\\", "/")
+
+        f_info = tarfile.TarInfo(archive_path)
+        f_info.size = len(content)
+        f_info.mode = 0o644
+        tf.addfile(f_info, io.BytesIO(content))
 
 
 def build_nginx_context_tar(files: dict[str, bytes]) -> io.BytesIO:
@@ -151,23 +196,7 @@ def build_nginx_context_tar(files: dict[str, bytes]) -> io.BytesIO:
         df_info.size = len(dockerfile_bytes)
         df_info.mode = 0o644
         tf.addfile(df_info, io.BytesIO(dockerfile_bytes))
-
-        seen_dirs: set[str] = set()
-        for rel_path, content in sorted(files.items()):
-            archive_path = f"site/{rel_path}"
-            parent = str(Path(archive_path).parent).replace("\\", "/")
-            while parent and parent != "." and parent not in seen_dirs:
-                seen_dirs.add(parent)
-                dir_info = tarfile.TarInfo(parent)
-                dir_info.type = tarfile.DIRTYPE
-                dir_info.mode = 0o755
-                tf.addfile(dir_info)
-                parent = str(Path(parent).parent).replace("\\", "/")
-
-            f_info = tarfile.TarInfo(archive_path)
-            f_info.size = len(content)
-            f_info.mode = 0o644
-            tf.addfile(f_info, io.BytesIO(content))
+        write_files_to_tar(tf, files, prefix="site/")
 
     buf.seek(0)
     return buf
@@ -238,6 +267,7 @@ def parse_deploy_payload(
         "image": qp.get("image"),
         "sample": qp.get("sample"),
         "autoscale": qp.get("autoscale"),
+        "type": qp.get("type"),
         "zip_bytes": None,
     }
 
@@ -257,7 +287,7 @@ def parse_deploy_payload(
             if filename or field_name in ("file", "zip", "archive", "bundle"):
                 if result["zip_bytes"] is None and (payload or filename):
                     result["zip_bytes"] = payload
-            elif field_name in ("name", "replicas", "image", "sample", "autoscale"):
+            elif field_name in ("name", "replicas", "image", "sample", "autoscale", "type"):
                 val = payload.decode("utf-8", errors="replace").strip()
                 if val:
                     result[field_name] = val
@@ -265,7 +295,7 @@ def parse_deploy_payload(
 
     if "application/x-www-form-urlencoded" in ct_low:
         parsed = parse_qs(raw_body.decode("utf-8", errors="replace"), keep_blank_values=False)
-        for key in ("name", "replicas", "image", "sample", "autoscale"):
+        for key in ("name", "replicas", "image", "sample", "autoscale", "type"):
             if key in parsed and parsed[key]:
                 result[key] = parsed[key][0].strip()
         return result
@@ -277,7 +307,7 @@ def parse_deploy_payload(
             raise HostingError(400, "Invalid JSON request body") from exc
         if not isinstance(body_json, dict):
             raise HostingError(400, "Request body must be a JSON object")
-        for key in ("name", "replicas", "image", "sample", "autoscale"):
+        for key in ("name", "replicas", "image", "sample", "autoscale", "type"):
             if key in body_json and body_json[key] is not None:
                 result[key] = body_json[key]
     return result

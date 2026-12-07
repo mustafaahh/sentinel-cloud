@@ -28,6 +28,11 @@ export interface HostedAppRecord {
   desired_replicas: number;
   healthy_replicas: number;
   source: string;
+  stack?: string;
+  port?: number;
+  deploy_type?: string;
+  mem_limit_mb?: number | null;
+  cpu_limit?: number | null;
   image: string;
   created_at: string;
   autoscale: boolean;
@@ -45,6 +50,9 @@ export interface AppReleaseRecord {
   version: number;
   action: 'deploy' | 'scale' | 'rollback' | 'autoscale' | string;
   source: string;
+  stack?: string;
+  port?: number;
+  deploy_type?: string;
   image: string;
   replicas: number;
   status: string;

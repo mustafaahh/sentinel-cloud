@@ -121,6 +121,7 @@ def start_app_replica(
     edge_network: str,
     cpu_limit: float = 0.25,
     mem_limit_mb: int = 64,
+    app_port: int = 80,
 ) -> dict[str, Any]:
     """Start one isolated hosted-app container on the edge network."""
     if docker_client is None:
@@ -130,6 +131,7 @@ def start_app_replica(
 
     nano_cpus = max(50_000_000, int(round(float(cpu_limit) * 1_000_000_000)))
     mem_limit = f"{max(32, int(mem_limit_mb))}m"
+    resolved_port = int(app_port or 80)
 
     docker_client.containers.run(
         image=image,
@@ -145,6 +147,7 @@ def start_app_replica(
             "sentinel.role": "app",
             "sentinel.app": app_name,
             "sentinel.zone": zone,
+            "sentinel.app_port": str(resolved_port),
         },
     )
 
@@ -156,6 +159,7 @@ def start_app_replica(
         "network": edge_network,
         "nano_cpus": nano_cpus,
         "mem_limit": mem_limit,
+        "port": resolved_port,
     }
 
 

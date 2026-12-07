@@ -44,6 +44,12 @@ export const HostedAppCard: React.FC<HostedAppCardProps> = ({
   const allHealthy = app.healthy_replicas >= app.desired_replicas && app.desired_replicas > 0;
   const statusBadge = allHealthy ? 'Healthy' : app.healthy_replicas > 0 ? 'Degraded' : 'Recovering';
   const statusTone = allHealthy ? 'ok' : app.healthy_replicas > 0 ? 'warn' : 'bad';
+  const isFullStack = app.stack === 'python' || app.stack === 'node';
+  const stackTag = app.sample
+    ? `sample:${app.sample}`
+    : isFullStack
+      ? `${app.stack}:${app.port ?? (app.stack === 'python' ? 8000 : 3000)}`
+      : app.source;
 
   const dots = app.containers.length
     ? app.containers
@@ -61,7 +67,8 @@ export const HostedAppCard: React.FC<HostedAppCardProps> = ({
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <strong style={{ fontSize: 15, letterSpacing: '-0.02em' }}>{app.name}</strong>
             <span className="tag">v{app.version}</span>
-            <span className="tag">{app.sample ? `sample:${app.sample}` : app.source}</span>
+            <span className="tag">{stackTag}</span>
+            {app.mem_limit_mb ? <span className="tag">{app.mem_limit_mb}M</span> : null}
           </div>
           <div className="small muted mono" style={{ marginTop: 3 }}>
             {app.healthy_replicas}/{app.desired_replicas} replicas up · {app.image}
@@ -118,34 +125,36 @@ export const HostedAppCard: React.FC<HostedAppCardProps> = ({
           <input
             type="checkbox"
             checked={app.autoscale}
-            disabled={!canOperate || busyAction !== null}
+            disabled={!canOperate || isFullStack || busyAction !== null}
             onChange={(e) => onToggleAutoscale(app.name, e.target.checked)}
           />
-          <span>Autoscale {app.autoscale ? 'ON' : 'OFF'}</span>
+          <span>{isFullStack ? '1 replica fixed' : `Autoscale ${app.autoscale ? 'ON' : 'OFF'}`}</span>
         </label>
 
         {canOperate && (
           <div className="app-actions-group">
-            <div className="scale-inline">
-              <input
-                type="number"
-                min={1}
-                max={6}
-                aria-label={`Target replicas for ${app.name}`}
-                className="input-ctrl"
-                style={{ width: 58, padding: '5px 7px', fontSize: 11 }}
-                value={targetReplicas}
-                onChange={(e) => setTargetReplicas(Math.max(1, Math.min(6, Number(e.target.value) || 1)))}
-              />
-              <button
-                type="button"
-                className="secondary-btn"
-                disabled={busyAction !== null}
-                onClick={() => onScale(app.name, targetReplicas)}
-              >
-                {busyAction === `scale:${app.name}` ? 'Scaling...' : 'Scale'}
-              </button>
-            </div>
+            {!isFullStack && (
+              <div className="scale-inline">
+                <input
+                  type="number"
+                  min={1}
+                  max={6}
+                  aria-label={`Target replicas for ${app.name}`}
+                  className="input-ctrl"
+                  style={{ width: 58, padding: '5px 7px', fontSize: 11 }}
+                  value={targetReplicas}
+                  onChange={(e) => setTargetReplicas(Math.max(1, Math.min(6, Number(e.target.value) || 1)))}
+                />
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  disabled={busyAction !== null}
+                  onClick={() => onScale(app.name, targetReplicas)}
+                >
+                  {busyAction === `scale:${app.name}` ? 'Scaling...' : 'Scale'}
+                </button>
+              </div>
+            )}
             <button
               type="button"
               className="secondary-btn"

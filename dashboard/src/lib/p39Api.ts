@@ -46,6 +46,7 @@ export async function deployHostedApp(
     sample?: string;
     image?: string;
     zipFile?: File | null;
+    type?: 'static' | 'auto_detect';
   }
 ): Promise<HostedAppRecord> {
   if (payload.zipFile) {
@@ -53,6 +54,9 @@ export async function deployHostedApp(
     fd.append('name', payload.name);
     fd.append('replicas', String(payload.replicas));
     fd.append('autoscale', String(payload.autoscale));
+    if (payload.type) {
+      fd.append('type', payload.type);
+    }
     fd.append('file', payload.zipFile);
     let resp: Response;
     try {

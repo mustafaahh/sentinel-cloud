@@ -319,18 +319,24 @@ def notify_node_changed(n: NodeState) -> None:
 
 
 async def _check_app_health_async(name: str) -> tuple[bool, bool, float]:
-    return await _bounded_health_check(name, "app")
+    node = nodes.get(name)
+    app_name = node.app_name if node is not None else None
+    port = hosting_manager.get_app_port(app_name) if app_name else 80
+    return await _bounded_health_check(name, "app", port=port if port != 80 else None)
 
 
 _health_executor = ThreadPoolExecutor(max_workers=32, thread_name_prefix="health")
 
 
-async def _bounded_health_check(name: str, role: str) -> tuple[bool, bool, float]:
+async def _bounded_health_check(name: str, role: str, port: Optional[int] = None) -> tuple[bool, bool, float]:
     """Run check_node_health with a hard timeout so Docker DNS NXDOMAIN cannot stall the loop."""
     loop = asyncio.get_running_loop()
     try:
+        args: tuple[Any, ...] = (
+            (check_node_health, name, role, port) if port is not None else (check_node_health, name, role)
+        )
         return await asyncio.wait_for(
-            loop.run_in_executor(_health_executor, check_node_health, name, role),
+            loop.run_in_executor(_health_executor, *args),
             timeout=1.2,
         )
     except asyncio.TimeoutError:
@@ -807,7 +813,18 @@ async def health_monitor_loop():
                 and not (n.role == "app" and n.state == "starting" and hosting_manager.is_app_locked(n.app_name))
             ]
             results = await asyncio.gather(
-                *(_bounded_health_check(n.name, n.role) for n in current_nodes),
+                *(
+                    _bounded_health_check(
+                        n.name,
+                        n.role,
+                        port=(
+                            p
+                            if n.role == "app" and (p := hosting_manager.get_app_port(n.app_name)) != 80
+                            else None
+                        ),
+                    )
+                    for n in current_nodes
+                ),
                 return_exceptions=True,
             )
 
@@ -2044,7 +2061,7 @@ async def post_deploy_app(
     request: Request,
     _user: AuthUser = Depends(require_operator),
 ):
-    """Deploy a static zip, sample site, or allowlisted container image as a self-healing hosted app."""
+    """Deploy a static/auto-detect project zip, sample site, or allowlisted container image."""
     content_type = request.headers.get("content-type", "")
     raw_body = await request.body()
     try:
@@ -2056,6 +2073,7 @@ async def post_deploy_app(
             image=payload.get("image"),
             sample=payload.get("sample"),
             autoscale=_parse_bool_flag(payload.get("autoscale")),
+            deploy_type=payload.get("type"),
         )
     except HostingError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc

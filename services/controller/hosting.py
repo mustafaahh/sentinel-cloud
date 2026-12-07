@@ -57,6 +57,13 @@ from hosting_releases import (
     scale_hosted_app_and_record,
     set_hosted_app_autoscale,
 )
+from hosting_detect import (
+    build_project_context_tar,
+    detect_project_stack,
+    normalize_deploy_type,
+    validate_and_extract_project_zip,
+    validate_static_fallback_files,
+)
 from hosting_utils import (
     HostingError,
     build_nginx_context_tar,
@@ -100,6 +107,7 @@ class HostingManager:
         self.gateway_probe = gateway_probe
         self.health_timeout_s = health_timeout_s
         self._apps: dict[str, HostedApp] = {}
+        self._app_ports: dict[str, int] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self.release_store = HostingReleaseStore(self.apps_store_path)
         self._last_autoscale_ts: dict[str, float] = {}
@@ -139,6 +147,15 @@ class HostingManager:
             raise HostingError(404, f"App '{name}' not found")
         return serialize_app(app, self._app_nodes(app.name))
 
+    def get_app_port(self, app_name: Optional[str]) -> int:
+        """Return internal HTTP port for an app (8000 Python, 3000 Node, 80 static/image)."""
+        if not app_name:
+            return 80
+        app = self._apps.get(app_name)
+        if app is not None:
+            return int(getattr(app, "port", 80) or 80)
+        return int(self._app_ports.get(app_name, 80))
+
     def _sync_app_nginx(self, name: str, include_nodes: Optional[list[str]] = None) -> bool:
         nodes = self._app_nodes(name)
         include_set = set(include_nodes or [])
@@ -147,7 +164,7 @@ class HostingManager:
         if not candidates:
             remove_app_nginx_conf(name, apps_dir=self.apps_conf_dir)
         else:
-            write_app_nginx_conf(name, candidates, apps_dir=self.apps_conf_dir)
+            write_app_nginx_conf(name, candidates, apps_dir=self.apps_conf_dir, port=self.get_app_port(name))
         return reload_gateway_nginx(self.docker_client_getter(), self.gateway_container)
 
     async def _wait_for_gateway_route(self, name: str) -> None:
@@ -187,6 +204,9 @@ class HostingManager:
         app.next_index += 1
         cname = f"app-{app.name}-{idx}"
         edge_net = resolve_edge_network(client, self.edge_network_override, self.gateway_container)
+        cpu_limit = float(app.cpu_limit) if getattr(app, "cpu_limit", None) is not None else cfg["app_cpu"]
+        mem_limit_mb = int(app.mem_limit_mb) if getattr(app, "mem_limit_mb", None) is not None else cfg["app_mem_mb"]
+        app_port = int(getattr(app, "port", 80) or 80)
         await asyncio.to_thread(
             start_app_replica,
             client,
@@ -195,8 +215,9 @@ class HostingManager:
             zone=chosen_zone,
             image=app.image,
             edge_network=edge_net,
-            cpu_limit=cfg["app_cpu"],
-            mem_limit_mb=cfg["app_mem_mb"],
+            cpu_limit=cpu_limit,
+            mem_limit_mb=mem_limit_mb,
+            app_port=app_port,
         )
         node = self.node_factory(name=cname, zone=chosen_zone, state="starting", role="app", app_name=app.name)
         self.node_getter()[cname] = node
@@ -207,8 +228,16 @@ class HostingManager:
         startup_sync_apps(self)
 
     async def _prepare_image(
-        self, clean_name: str, zip_bytes: Optional[bytes], image: Optional[str], cfg: dict[str, Any], client: Any
-    ) -> tuple[str, str]:
+        self,
+        clean_name: str,
+        zip_bytes: Optional[bytes],
+        image: Optional[str],
+        cfg: dict[str, Any],
+        client: Any,
+        *,
+        deploy_type: str = "static",
+    ) -> tuple[str, str, str, int]:
+        clean_type = normalize_deploy_type(deploy_type)
         if image is not None and not isinstance(image, str):
             raise HostingError(400, "image must be a string")
         clean_image = (image or "").strip() or None
@@ -217,14 +246,24 @@ class HostingManager:
             raise HostingError(400, "Provide exactly one source: static zip upload or allowlisted image")
         if has_zip:
             assert zip_bytes is not None
-            files = validate_and_extract_static_zip(zip_bytes, max_zip_mb=cfg["max_zip_mb"])
-            tar_buf = build_nginx_context_tar(files)
+            if clean_type == "auto_detect":
+                files = validate_and_extract_project_zip(zip_bytes, max_zip_mb=cfg["max_zip_mb"])
+                stack, port, dockerfile_text = detect_project_stack(files)
+                if dockerfile_text is not None:
+                    tar_buf = build_project_context_tar(files, dockerfile_text)
+                else:
+                    validate_static_fallback_files(files)
+                    tar_buf = build_nginx_context_tar(files)
+            else:
+                files = validate_and_extract_static_zip(zip_bytes, max_zip_mb=cfg["max_zip_mb"])
+                stack, port = "static", 80
+                tar_buf = build_nginx_context_tar(files)
             tag = f"sentinel-app-{clean_name}"
             try:
                 await asyncio.to_thread(build_app_image, client, tag, tar_buf)
             except RuntimeError as exc:
                 raise HostingError(500, str(exc)) from exc
-            return "zip", tag
+            return "zip", tag, stack, port
         assert clean_image is not None
         if clean_image not in cfg["allowed_images"]:
             raise HostingError(400, f"Image '{clean_image}' is not allowed. Allowed: {', '.join(cfg['allowed_images'])}")
@@ -232,7 +271,7 @@ class HostingManager:
             await asyncio.to_thread(ensure_image_available, client, clean_image)
         except RuntimeError as exc:
             raise HostingError(500, str(exc)) from exc
-        return "image", clean_image
+        return "image", clean_image, "image", 80
 
     async def deploy_app(
         self,
@@ -243,6 +282,8 @@ class HostingManager:
         image: Optional[str] = None,
         sample: Optional[str] = None,
         autoscale: bool = False,
+        deploy_type: Optional[str] = None,
+        type: Optional[str] = None,  # noqa: A002
     ) -> dict[str, Any]:
         return await deploy_hosted_app(
             self,
@@ -252,6 +293,7 @@ class HostingManager:
             image=image,
             sample=sample,
             autoscale=autoscale,
+            deploy_type=deploy_type if deploy_type is not None else type,
         )
 
     async def delete_app(self, name: str) -> dict[str, Any]:

@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { generateQrMatrix, versionBits } from '../src/lib/qr.js';
 import { buildSimulatedCapacity } from '../src/lib/p39SampleData.js';
 import { INITIAL_SENTINEL_STATE, sentinelReducer } from '../src/store/sentinelStore.js';
@@ -48,4 +51,18 @@ test('sentinelReducer stores WS_ARENA_LEADERBOARD updates and capacity simulator
   const boosted = buildSimulatedCapacity(32, 128, 30, 80);
   assert.ok(boosted.projected_peak_cpu_pct < base.projected_peak_cpu_pct);
   assert.ok(boosted.headroom_pct > base.headroom_pct);
+});
+
+test('DeployPage supports Upload Project (Zip), Project Type selector, and full-stack warning', () => {
+  const dashDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const deploySrc = fs.readFileSync(path.join(dashDir, 'src', 'pages', 'DeployPage.tsx'), 'utf-8');
+  const apiSrc = fs.readFileSync(path.join(dashDir, 'src', 'lib', 'p39Api.ts'), 'utf-8');
+
+  assert.ok(deploySrc.includes('Upload Project (Zip)'));
+  assert.ok(deploySrc.includes('Project Type'));
+  assert.ok(deploySrc.includes('Static Website'));
+  assert.ok(deploySrc.includes('Full-Stack (Auto-Detect)'));
+  assert.ok(deploySrc.includes('auto_detect'));
+  assert.ok(deploySrc.includes('Full-stack apps are limited to 1 replica and 512MB RAM.'));
+  assert.ok(apiSrc.includes("fd.append('type', payload.type)"));
 });

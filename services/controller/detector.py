@@ -12,14 +12,16 @@ States:
 import json
 import os
 import time
+from typing import Optional
+import urllib.error
 import urllib.request
 
 
-def check_node_health(name: str, role: str = "api") -> tuple[bool, bool, float]:
-    """Check health of a node (8000 api, 7000 storage, 7200 chunk, 7310 worker, 80 app)."""
+def check_node_health(name: str, role: str = "api", port: Optional[int] = None) -> tuple[bool, bool, float]:
+    """Check health of a node (8000 api, 7000 storage, 7200 chunk, 7310 worker, 80/8000/3000 app)."""
     if role == "app":
-        port = int(os.getenv("APP_PORT", "80"))
-        url = f"http://{name}:{port}/"
+        resolved_port = int(port) if port is not None else int(os.getenv("APP_PORT", "80"))
+        url = f"http://{name}:{resolved_port}/"
         t0 = time.time()
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Sentinel-Controller"})
@@ -28,6 +30,11 @@ def check_node_health(name: str, role: str = "api") -> tuple[bool, bool, float]:
                 if 200 <= resp.status < 400:
                     return True, True, latency
                 return False, False, latency
+        except urllib.error.HTTPError as err:
+            latency = (time.time() - t0) * 1000.0
+            if resolved_port != 80 and err.code < 500:
+                return True, True, latency
+            return False, False, latency
         except Exception:
             latency = (time.time() - t0) * 1000.0
             return False, False, latency

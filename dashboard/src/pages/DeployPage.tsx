@@ -43,6 +43,7 @@ export interface DeployPageProps {
 }
 
 type SourceKind = 'sample' | 'zip' | 'image';
+type ProjectType = 'static' | 'auto_detect';
 
 const PIPELINE_NAMES = ['Validate', 'Package', 'Deploy', 'Route', 'Live'];
 
@@ -66,11 +67,16 @@ export const DeployPage: React.FC<DeployPageProps> = ({
 
   const [appName, setAppName] = useState('my-site');
   const [sourceKind, setSourceKind] = useState<SourceKind>('sample');
+  const [projectType, setProjectType] = useState<ProjectType>('static');
   const [selectedSample, setSelectedSample] = useState('hello');
   const [zipFile, setZipFile] = useState<File | null>(null);
   const [customImage, setCustomImage] = useState('nginx:alpine');
   const [replicas, setReplicas] = useState(3);
   const [autoscale, setAutoscale] = useState(false);
+
+  const isFullStackZip = sourceKind === 'zip' && projectType === 'auto_detect';
+  const effectiveReplicas = isFullStackZip ? 1 : replicas;
+  const effectiveAutoscale = isFullStackZip ? false : autoscale;
 
   const [deployStage, setDeployStage] = useState<number>(isSim ? 5 : 0);
   const [deployProgress, setDeployProgress] = useState<number>(isSim ? 100 : 0);
@@ -138,13 +144,21 @@ export const DeployPage: React.FC<DeployPageProps> = ({
   }, [loadAll]);
 
   const pipelineSteps: StepItem[] = useMemo(() => {
-    const captions = ['Schema & limits', sourceKind === 'zip' ? 'Zip static build' : `${selectedSample} site`, `${replicas}x replicas`, 'Nginx gateway', 'Healthy URL'];
+    const pkgCaption =
+      sourceKind === 'zip'
+        ? projectType === 'auto_detect'
+          ? 'Auto-detect build'
+          : 'Zip static build'
+        : sourceKind === 'image'
+          ? customImage
+          : `${selectedSample} site`;
+    const captions = ['Schema & limits', pkgCaption, `${effectiveReplicas}x replica${effectiveReplicas === 1 ? '' : 's'}`, 'Nginx gateway', 'Healthy URL'];
     return PIPELINE_NAMES.map((label, idx) => {
       const status: StepItem['status'] =
         deployStage > idx ? 'done' : deployStage === idx && deploying ? 'active' : 'pending';
       return { label, caption: captions[idx], status };
     });
-  }, [deployStage, deploying, sourceKind, selectedSample, replicas]);
+  }, [deployStage, deploying, sourceKind, projectType, customImage, selectedSample, effectiveReplicas]);
 
   const handleDeploy = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -155,7 +169,7 @@ export const DeployPage: React.FC<DeployPageProps> = ({
       return;
     }
     if (sourceKind === 'zip' && !zipFile) {
-      onNotify('Missing zip archive', 'Select a .zip file containing static site assets.', 'amber');
+      onNotify('Missing zip archive', 'Select a .zip file to upload your project.', 'amber');
       return;
     }
 
@@ -170,21 +184,28 @@ export const DeployPage: React.FC<DeployPageProps> = ({
     try {
       if (isSim || !session.token) {
         await new Promise((r) => setTimeout(r, 700));
+        const simPort = isFullStackZip ? 8000 : 80;
+        const simStack = isFullStackZip ? 'python' : sourceKind === 'image' ? 'image' : 'static';
         const fakeApp: HostedAppRecord = {
           name: cleanName,
-          replicas,
-          desired_replicas: replicas,
-          healthy_replicas: replicas,
+          replicas: effectiveReplicas,
+          desired_replicas: effectiveReplicas,
+          healthy_replicas: effectiveReplicas,
           source: sourceKind === 'image' ? 'image' : 'zip',
+          stack: simStack,
+          port: simPort,
+          deploy_type: sourceKind === 'zip' ? projectType : 'static',
+          mem_limit_mb: isFullStackZip ? 512 : 64,
+          cpu_limit: isFullStackZip ? 0.5 : 0.25,
           image: sourceKind === 'image' ? customImage : `sentinel-app-${cleanName}`,
           created_at: new Date().toISOString(),
-          autoscale,
+          autoscale: effectiveAutoscale,
           version: 1,
           sample: sourceKind === 'sample' ? selectedSample : null,
           url: `http://localhost:8080/apps/${cleanName}/`,
           host_url: `http://${cleanName}.localhost:8080`,
           path_url: `http://localhost:8080/apps/${cleanName}/`,
-          containers: Array.from({ length: replicas }, (_, i) => ({
+          containers: Array.from({ length: effectiveReplicas }, (_, i) => ({
             name: `app-${cleanName}-${i + 1}`,
             zone: ['zone-a', 'zone-b', 'zone-c'][i % 3],
             state: 'healthy',
@@ -199,29 +220,33 @@ export const DeployPage: React.FC<DeployPageProps> = ({
             version: 1,
             action: 'deploy',
             source: sourceKind,
+            stack: simStack,
+            port: simPort,
+            deploy_type: sourceKind === 'zip' ? projectType : 'static',
             image: fakeApp.image,
-            replicas,
+            replicas: effectiveReplicas,
             status: 'success',
             timestamp: new Date().toISOString(),
             ts_epoch: Date.now() / 1000,
             sample: fakeApp.sample,
-            note: `Simulated deploy (${sourceKind})`,
+            note: `Simulated deploy (${isFullStackZip ? 'auto_detect' : sourceKind})`,
           },
           ...prev,
         ]);
         setDeployStage(5);
         setDeployProgress(100);
-        onNotify('App deployed (simulated)', `${cleanName} live with ${replicas} replicas.`, 'green');
+        onNotify('App deployed (simulated)', `${cleanName} live with ${effectiveReplicas} replica${effectiveReplicas === 1 ? '' : 's'}.`, 'green');
         return;
       }
 
       const created = await deployHostedApp(session.token, {
         name: cleanName,
-        replicas,
-        autoscale,
+        replicas: effectiveReplicas,
+        autoscale: effectiveAutoscale,
         sample: sourceKind === 'sample' ? selectedSample : undefined,
         zipFile: sourceKind === 'zip' ? zipFile : undefined,
         image: sourceKind === 'image' ? customImage : undefined,
+        type: sourceKind === 'zip' ? projectType : undefined,
       });
       setDeployStage(5);
       setDeployProgress(100);
@@ -386,7 +411,7 @@ export const DeployPage: React.FC<DeployPageProps> = ({
         <ModuleStat
           label="Active replicas"
           value={`${totalHealthy}/${totalDesired}`}
-          detail={`Zone-spread · 64 MB limit`}
+          detail="Zone-spread · 64M static / 512M full-stack"
         />
         <ModuleStat
           label="Releases recorded"
@@ -412,7 +437,11 @@ export const DeployPage: React.FC<DeployPageProps> = ({
       </Panel>
 
       <div className="deploy-layout" style={{ marginTop: 14 }}>
-        <Panel title="Deploy new site or container" subtitle="One-click static bundle, sample app, or allowlisted image" badge="64M SANDBOX">
+        <Panel
+          title="Deploy new site or container"
+          subtitle="One-click project zip (static or full-stack), sample app, or allowlisted image"
+          badge={isFullStackZip ? '512M · 1 REPLICA' : '64M SANDBOX'}
+        >
           <form ref={formRef} onSubmit={handleDeploy} className="deploy-form">
             <div className="deploy-form-grid">
               <label className="form-field">
@@ -427,13 +456,14 @@ export const DeployPage: React.FC<DeployPageProps> = ({
                 />
               </label>
               <label className="form-field">
-                <span>Replicas (1-6)</span>
+                <span>{isFullStackZip ? 'Replicas (fixed at 1)' : 'Replicas (1-6)'}</span>
                 <input
                   type="number"
                   min={1}
-                  max={6}
+                  max={isFullStackZip ? 1 : 6}
+                  disabled={isFullStackZip}
                   className="input-ctrl"
-                  value={replicas}
+                  value={effectiveReplicas}
                   onChange={(e) => setReplicas(Math.max(1, Math.min(6, Number(e.target.value) || 1)))}
                 />
               </label>
@@ -444,7 +474,7 @@ export const DeployPage: React.FC<DeployPageProps> = ({
                 Sample site
               </button>
               <button type="button" className={sourceKind === 'zip' ? 'active' : ''} onClick={() => setSourceKind('zip')}>
-                Static .zip upload
+                Upload Project (Zip)
               </button>
               <button type="button" className={sourceKind === 'image' ? 'active' : ''} onClick={() => setSourceKind('image')}>
                 Container image
@@ -479,15 +509,46 @@ export const DeployPage: React.FC<DeployPageProps> = ({
             )}
 
             {sourceKind === 'zip' && (
-              <label className="form-field">
-                <span>Static site zip (max 10 MB, HTML/CSS/JS/assets only)</span>
-                <input
-                  type="file"
-                  accept=".zip,application/zip"
-                  className="input-ctrl"
-                  onChange={(e) => setZipFile(e.target.files?.[0] ?? null)}
-                />
-              </label>
+              <>
+                <label className="form-field">
+                  <span>Project Type</span>
+                  <select
+                    className="input-ctrl"
+                    aria-label="Project Type"
+                    value={projectType}
+                    onChange={(e) => {
+                      const next: ProjectType = e.target.value === 'auto_detect' ? 'auto_detect' : 'static';
+                      setProjectType(next);
+                      if (next === 'auto_detect') {
+                        setReplicas(1);
+                        setAutoscale(false);
+                      }
+                    }}
+                  >
+                    <option value="static">Static Website</option>
+                    <option value="auto_detect">Full-Stack (Auto-Detect)</option>
+                  </select>
+                </label>
+
+                <div className="zero-loss-banner warn" role="alert">
+                  <strong>⚠ Full-Stack Resource Limit</strong>
+                  <span>Full-stack apps are limited to 1 replica and 512MB RAM.</span>
+                </div>
+
+                <label className="form-field">
+                  <span>
+                    {projectType === 'auto_detect'
+                      ? 'Upload Project (Zip) (max 10 MB — Python requirements.txt, Node package.json, or static fallback)'
+                      : 'Upload Project (Zip) (max 10 MB — HTML/CSS/JS/assets only)'}
+                  </span>
+                  <input
+                    type="file"
+                    accept=".zip,application/zip"
+                    className="input-ctrl"
+                    onChange={(e) => setZipFile(e.target.files?.[0] ?? null)}
+                  />
+                </label>
+              </>
             )}
 
             {sourceKind === 'image' && (
@@ -504,11 +565,15 @@ export const DeployPage: React.FC<DeployPageProps> = ({
               <label className="switch-label">
                 <input
                   type="checkbox"
-                  checked={autoscale}
-                  disabled={!canOp}
+                  checked={effectiveAutoscale}
+                  disabled={!canOp || isFullStackZip}
                   onChange={(e) => setAutoscale(e.target.checked)}
                 />
-                <span>Enable per-app CPU autoscaling</span>
+                <span>
+                  {isFullStackZip
+                    ? 'Autoscale disabled (1 replica limit)'
+                    : 'Enable per-app CPU autoscaling'}
+                </span>
               </label>
               <button type="submit" className="primary-btn" disabled={!canOp || deploying}>
                 {deploying ? 'Deploying...' : canOp ? 'Deploy application' : 'Operator role required'}
@@ -522,7 +587,7 @@ export const DeployPage: React.FC<DeployPageProps> = ({
             <div><strong>Path routing:</strong> <span className="mono">{lanInfo.gateway_url}/apps/&lt;name&gt;/</span></div>
             <div style={{ marginTop: 4 }}><strong>Host routing:</strong> <span className="mono">http://&lt;name&gt;.localhost:8080</span></div>
             <div className="muted" style={{ marginTop: 6 }}>
-              Every hosted container runs non-privileged on <span className="mono">sentinel_edge</span> with 64 MB RAM &amp; 0.25 vCPU and auto-heals if killed.
+              Hosted containers run non-privileged on <span className="mono">sentinel_edge</span> with 64 MB RAM / 0.25 vCPU (static) or 512 MB RAM / 0.5 vCPU (full-stack, 1 replica) and auto-heal if killed.
             </div>
           </div>
         </Panel>
