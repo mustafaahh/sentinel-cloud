@@ -1,12 +1,32 @@
+﻿# Environment files with secrets
+.env
+.env.*
+!.env.example
+
+# Python
 __pycache__/
-*.py[cod]
-*$py.class
-.pytest_cache/
+*.pyc
+.venv/
+venv/
+
+# Node
 node_modules/
 dist/
-.test-dist/
-.DS_Store
-*.log
+build/
+
+# Database files
+*.sqlite
+*.db
+*.sqlite3
+
+# Docker volumes and local data
 data/
-gateway/generated/apps/*.conf
-gateway/generated/apps/*.loc
+logs/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Screenshots and temporary test outputs
+design/screens/
+*.log
